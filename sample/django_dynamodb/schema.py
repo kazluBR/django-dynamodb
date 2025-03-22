@@ -5,11 +5,6 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         table_name = model._meta.db_table
         key_field = model._meta.pk.name
 
-        table = self.connection.create_table(
-            TableName=table_name,
-            KeySchema=[{"AttributeName": key_field, "KeyType": "HASH"}],
-            AttributeDefinitions=[{"AttributeName": key_field, "AttributeType": "S"}],
-            ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 5},
-        )
-
-        table.wait_until_exists()
+        with self.connection.cursor() as cursor:
+            create_sql = f"CREATE TABLE {table_name} ({key_field} STRING PRIMARY KEY)"
+            cursor.execute(create_sql)

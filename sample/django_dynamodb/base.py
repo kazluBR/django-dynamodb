@@ -4,8 +4,13 @@ from .client import DatabaseClient
 from .creation import DatabaseCreation
 from .features import DatabaseFeatures
 from .introspection import DatabaseIntrospection
+from .schema import DatabaseSchemaEditor 
+from .cursor import DatabaseCursor
 import boto3
 
+class Database:
+    DataError = Exception
+ 
 class DatabaseWrapper(BaseDatabaseWrapper):
     vendor = "dynamodb"
     client_class = DatabaseClient
@@ -13,6 +18,24 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     features_class = DatabaseFeatures
     introspection_class = DatabaseIntrospection
     ops_class = DatabaseOperations
+    Database = Database
+    SchemaEditorClass = DatabaseSchemaEditor
+
+    operators = {
+        "exact": "= %s",
+        "iexact": "= %s",
+        "contains": "CONTAINS %s",
+        "icontains": "CONTAINS %s",
+        "gt": "> %s",
+        "gte": ">= %s",
+        "lt": "< %s",
+        "lte": "<= %s",
+        "startswith": "BEGINS_WITH %s",
+        "istartswith": "BEGINS_WITH %s",
+        "endswith": "ENDS_WITH %s",
+        "iendswith": "ENDS_WITH %s",
+        "isnull": "attribute_exists(%s) = false",
+    }
 
     def __init__(self, settings_dict, alias="default"):
         super().__init__(settings_dict, alias)
@@ -34,12 +57,14 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def get_new_connection(self, conn_params):
         return boto3.resource("dynamodb", **conn_params)
 
-    def connect(self):
-        if self.connection is None:
-            self.connection = self.get_new_connection(self.get_connection_params())
+    def _set_autocommit(self, autocommit):
+        pass
 
     def close(self):
         self.connection = None
 
     def is_usable(self):
         return self.connection is not None
+    
+    def create_cursor(self, name=None):
+        return DatabaseCursor(self.connection)
