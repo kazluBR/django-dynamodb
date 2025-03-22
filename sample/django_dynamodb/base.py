@@ -1,13 +1,28 @@
 from django.db.backends.base.base import BaseDatabaseWrapper
+from .operations import DatabaseOperations
+from .client import DatabaseClient
+from .creation import DatabaseCreation
+from .features import DatabaseFeatures
+from .introspection import DatabaseIntrospection
 import boto3
 
 class DatabaseWrapper(BaseDatabaseWrapper):
     vendor = "dynamodb"
+    client_class = DatabaseClient
+    creation_class = DatabaseCreation
+    features_class = DatabaseFeatures
+    introspection_class = DatabaseIntrospection
+    ops_class = DatabaseOperations
 
     def __init__(self, settings_dict, alias="default"):
         super().__init__(settings_dict, alias)
         self.settings_dict = settings_dict
         self.connection = None
+        self.ops = self.ops_class(self)
+        self.client = self.client_class(self)
+        self.creation = self.creation_class(self)
+        self.features = self.features_class(self)
+        self.introspection = self.introspection_class(self)
 
     def get_connection_params(self):
         return {
