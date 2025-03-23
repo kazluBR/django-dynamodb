@@ -4,7 +4,7 @@ from .client import DatabaseClient
 from .creation import DatabaseCreation
 from .features import DatabaseFeatures
 from .introspection import DatabaseIntrospection
-from .schema import DatabaseSchemaEditor 
+from .schema import DatabaseSchemaEditor
 from .cursor import DatabaseCursor
 import boto3
 
@@ -13,14 +13,17 @@ class Database:
  
 class DatabaseWrapper(BaseDatabaseWrapper):
     vendor = "dynamodb"
+    display_name = "DynamoDB"
+
+    Database = Database
+    SchemaEditorClass = DatabaseSchemaEditor
+
     client_class = DatabaseClient
     creation_class = DatabaseCreation
     features_class = DatabaseFeatures
     introspection_class = DatabaseIntrospection
     ops_class = DatabaseOperations
-    Database = Database
-    SchemaEditorClass = DatabaseSchemaEditor
-
+    
     operators = {
         "exact": "= %s",
         "iexact": "= %s",
@@ -40,12 +43,12 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def __init__(self, settings_dict, alias="default"):
         super().__init__(settings_dict, alias)
         self.settings_dict = settings_dict
-        self.connection = None
         self.ops = self.ops_class(self)
         self.client = self.client_class(self)
         self.creation = self.creation_class(self)
         self.features = self.features_class(self)
         self.introspection = self.introspection_class(self)
+        self.connection = None
 
     def get_connection_params(self):
         return {
@@ -60,11 +63,14 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def _set_autocommit(self, autocommit):
         pass
 
+    def commit(self):
+        pass
+
     def close(self):
         self.connection = None
 
     def is_usable(self):
-        return self.connection is not None
+        return self._connection is not None
     
     def create_cursor(self, name=None):
         return DatabaseCursor(self.connection)

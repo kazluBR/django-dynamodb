@@ -6,3 +6,4 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     can_introspect_binary_field = False
     supports_subqueries = False
     supports_timezones = False
+    has_bulk_insert = False

@@ -1,4 +1,6 @@
 import re
+import uuid
+import botocore.exceptions
 
 class DatabaseCursor:
     def __init__(self, connection):
@@ -7,73 +9,82 @@ class DatabaseCursor:
         self.index = 0
 
     def execute(self, query, params=None):
-        if query.lower().startswith("select"):
+        query_lower = query.lower()
+
+        if query_lower.startswith("select"):
             return self._handle_select(query, params)
-        elif query.lower().startswith("insert"):
+        elif query_lower.startswith("insert"):
             return self._handle_insert(query, params)
-        elif query.lower().startswith("update"):
+        elif query_lower.startswith("update"):
             return self._handle_update(query, params)
-        elif query.lower().startswith("delete"):
+        elif query_lower.startswith("delete"):
             return self._handle_delete(query, params)
-        elif query.lower().startswith("create table"):
+        elif query_lower.startswith("create table"):
             return self._handle_create_table(query, params)
+        elif query_lower.startswith("alter table"):
+            return None
+        elif query_lower.startswith("alter column"):
+            return None
+        elif query_lower.startswith("create index"):
+            return None
         else:
             raise NotImplementedError("DynamoDB doesn't support SQL directly.")
 
     def _handle_create_table(self, query, params=None):
-        match = re.match(r"CREATE TABLE (\w+) \((.+)\)", query, re.IGNORECASE)
-        if not match:
-            raise ValueError("Invalid CREATE TABLE syntax.")
-
-        table_name, columns_str = match.groups()
-
-        columns = [col.strip() for col in columns_str.split(",")]
-
-        key_schema = []
-        attribute_definitions = []
-
-        for col in columns:
-            parts = col.split()
-            col_name = parts[0]
-            col_type = parts[1].upper()
-
-            if "PRIMARY KEY" in col:
-                key_schema.append({"AttributeName": col_name, "KeyType": "HASH"})
-
-            if col_type in ["VARCHAR", "TEXT", "CHAR"]:
-                attribute_definitions.append({"AttributeName": col_name, "AttributeType": "S"})
-            elif col_type in ["INTEGER", "BIGINT", "SMALLINT"]:
-                attribute_definitions.append({"AttributeName": col_name, "AttributeType": "N"})
-            elif col_type in ["BLOB", "BYTEA"]:
-                attribute_definitions.append({"AttributeName": col_name, "AttributeType": "B"})
-            else:
-                attribute_definitions.append({"AttributeName": col_name, "AttributeType": "S"})
-
-        if not key_schema:
-            raise ValueError("A PRIMARY KEY is required for DynamoDB tables.")
+        table_name = self._extract_table_name(query)
 
         try:
-            self.connection.create_table(
+            self.connection.meta.client.create_table(
                 TableName=table_name,
-                KeySchema=key_schema,
-                AttributeDefinitions=attribute_definitions,
-                ProvisionedThroughput={"ReadCapacityUnits": 5, "WriteCapacityUnits": 5},
+                KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+                AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
+                BillingMode="PAY_PER_REQUEST",
             )
-            print(f"Table '{table_name}' created successfully!")
-        except self.connection.exceptions.ResourceInUseException:
-            print(f"Table '{table_name}' already exists.")
+            print(f"Table {table_name} created successfully.")
+        except botocore.exceptions.ClientError as e:
+            if e.response["Error"]["Code"] == "ResourceInUseException":
+                print(f"Table {table_name} already exists. Skipping creation.")
+            else:
+                raise
 
     def _handle_select(self, query, params):
         table_name = self._extract_table_name(query)
         table = self.connection.Table(table_name)
+        
         response = table.scan()
-        self.results = response.get("Items", [])
+        items = response.get("Items", [])
+
+        if not items:
+            self.results = []
+            self.index = 0
+            return
+
+        column_order = list(items[0].keys())
+        self.results = [tuple(item[col] for col in column_order) for item in items]
+
         self.index = 0
+
+    def _extract_insert_details(self, query):
+        query = query.lower().strip()
+
+        match = re.match(r"^insert into (\w+)\s*\((.*?)\)", query, re.IGNORECASE)
+        
+        if match:
+            columns = [col.strip() for col in match.group(2).split(",")]
+            return columns
+
+        return []
 
     def _handle_insert(self, query, params):
         table_name = self._extract_table_name(query)
+        columns  = self._extract_insert_details(query)
+        if columns and params:
+            item = {column: value for column, value in zip(columns, params)}
+
+        if "id" not in item:
+            item["id"] = str(uuid.uuid4())
+
         table = self.connection.Table(table_name)
-        item = self._extract_insert_values(query, params)
         table.put_item(Item=item)
 
     def _handle_update(self, query, params):
@@ -85,7 +96,7 @@ class DatabaseCursor:
     def _extract_table_name(self, query):
         query = query.lower()
 
-        match = re.match(r"create table (\w+) \((.+)\)", query, re.IGNORECASE)
+        match = re.match(r"^create table (\w+)\s*\(\s*\)$", query, re.IGNORECASE)
         if match:
             return match.group(1)
     
@@ -107,27 +118,23 @@ class DatabaseCursor:
 
         raise ValueError(f"Unable to determine table name in query: {query}")
 
-    def _extract_insert_values(self, query, params):
-        columns_start = query.index("(") + 1
-        columns_end = query.index(")")
-        columns = query[columns_start:columns_end].replace(" ", "").split(",")
-
-        values_start = query.rindex("(") + 1
-        values_end = query.rindex(")")
-        values = params if params else query[values_start:values_end].split(",")
-
-        return dict(zip(columns, values))
-
     def fetchone(self):
         if self.index < len(self.results):
-            result = self.results[self.index]
+            result_dict = self.results[self.index]
             self.index += 1
-            return result
+            return tuple(result_dict[col] for col in self.columns)
         return None
 
     def fetchall(self):
-        result = self.results[self.index :]
+        result = [
+            tuple(item[col] for col in self.columns) for item in self.results[self.index:]
+        ]
         self.index = len(self.results)
+        return result
+    
+    def fetchmany(self, size=1):
+        result = self.results[self.index : self.index + size]
+        self.index += len(result)
         return result
 
     def close(self):
