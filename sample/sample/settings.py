@@ -76,7 +76,7 @@ WSGI_APPLICATION = "sample.wsgi.application"
 DATABASES = {
     "default": {
         "ENGINE": "django_dynamodb",
-        "NAME": "my_database",
+        "PREFIX_NAME": "sample",
         "REGION": "us-east-1",
         "AWS_ACCESS_KEY_ID": "AKIA4Q75D4FBUBVC553T",
         "AWS_SECRET_ACCESS_KEY": "9qlGguvWaD4UgCjWztqVU91pnX+0VtxOm8D81n5K",

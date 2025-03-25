@@ -1,6 +1,8 @@
 import re
 import uuid
 import botocore.exceptions
+from boto3.dynamodb.conditions import Attr
+from django.conf import settings
 
 class DatabaseCursor:
     def __init__(self, connection):
@@ -32,26 +34,59 @@ class DatabaseCursor:
 
     def _handle_create_table(self, query, params=None):
         table_name = self._extract_table_name(query)
+        already_exists = table_name in self.connection.meta.client.list_tables()["TableNames"]
 
-        try:
-            self.connection.meta.client.create_table(
-                TableName=table_name,
-                KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
-                AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
-                BillingMode="PAY_PER_REQUEST",
-            )
-            print(f"Table {table_name} created successfully.")
-        except botocore.exceptions.ClientError as e:
-            if e.response["Error"]["Code"] == "ResourceInUseException":
-                print(f"Table {table_name} already exists. Skipping creation.")
-            else:
+        if not already_exists:
+            try:
+                self.connection.meta.client.create_table(
+                    TableName=table_name,
+                    KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+                    AttributeDefinitions=[
+                        {"AttributeName": "pk", "AttributeType": "S"},
+                        {"AttributeName": "id", "AttributeType": "N"}
+                    ],
+                    BillingMode="PAY_PER_REQUEST",
+                    GlobalSecondaryIndexes=[
+                        {
+                            "IndexName": "id-index",
+                            "KeySchema": [
+                                {"AttributeName": "id", "KeyType": "HASH"}
+                            ],
+                            "Projection": {"ProjectionType": "ALL"},
+                        }
+                    ]
+                )
+
+                waiter = self.connection.meta.client.get_waiter('table_exists')
+                waiter.wait(TableName=table_name)
+            except botocore.exceptions.ClientError as e:
                 raise
 
     def _handle_select(self, query, params):
         table_name = self._extract_table_name(query)
         table = self.connection.Table(table_name)
+
+        where_clause_match = re.search(r"WHERE\s+(.+?)\s+LIMIT", query, re.IGNORECASE)
         
-        response = table.scan()
+        filter_expression = None
+        if where_clause_match and params:
+            where_clause = where_clause_match.group(1)
+            conditions = where_clause.split("AND")
+            
+            filter_conditions = []
+            for i, condition in enumerate(conditions):
+                match = re.search(r"(\w+\.\w+)\s*=\s*%s", condition.strip())
+                if match:
+                    field = match.group(1).split(".")[-1]
+                    value = params[i]
+                    filter_conditions.append(Attr(field).eq(value))
+
+            if filter_conditions:
+                filter_expression = filter_conditions[0]
+                for expr in filter_conditions[1:]:
+                    filter_expression &= expr
+
+        response = table.scan(FilterExpression=filter_expression) if filter_expression else table.scan()
         items = response.get("Items", [])
 
         if not items:
@@ -59,8 +94,8 @@ class DatabaseCursor:
             self.index = 0
             return
 
-        column_order = list(items[0].keys())
-        self.results = [tuple(item[col] for col in column_order) for item in items]
+        column_order = ["id"] + [key for key in items[0].keys() if key != "id"]
+        self.results = [tuple(item.get(col, None) for col in column_order) for item in items]
 
         self.index = 0
 
@@ -75,16 +110,28 @@ class DatabaseCursor:
 
         return []
 
+    def _get_next_id(self, table):
+        try:
+            response = table.scan(ProjectionExpression="id")
+
+            ids = [item["id"] for item in response.get("Items", [])]
+            last_id = max(ids) if ids else 0
+        
+        except botocore.exceptions.ClientError as e:
+            last_id = 0
+
+        return last_id + 1
+    
     def _handle_insert(self, query, params):
         table_name = self._extract_table_name(query)
+        table = self.connection.Table(table_name)
+
         columns  = self._extract_insert_details(query)
         if columns and params:
             item = {column: value for column, value in zip(columns, params)}
+        item["pk"] = str(uuid.uuid4())
+        item["id"] = self._get_next_id(table)
 
-        if "id" not in item:
-            item["id"] = str(uuid.uuid4())
-
-        table = self.connection.Table(table_name)
         table.put_item(Item=item)
 
     def _handle_update(self, query, params):
@@ -96,25 +143,33 @@ class DatabaseCursor:
     def _extract_table_name(self, query):
         query = query.lower()
 
-        match = re.match(r"^create table (\w+)\s*\(\s*\)$", query, re.IGNORECASE)
+        prefix = settings.DATABASES["default"].get("PREFIX_NAME", '')
+        table_name = ""
+        
+        match = re.search(r"create table (\w+)", query, re.IGNORECASE)
         if match:
-            return match.group(1)
-    
+            table_name = match.group(1)
+            return f"{prefix}_{table_name}"
+        
         match = re.search(r"from\s+([a-zA-Z0-9_]+)", query)
         if match:
-            return match.group(1)
+            table_name = match.group(1)
+            return f"{prefix}_{table_name}"
 
         match = re.search(r"insert\s+into\s+([a-zA-Z0-9_]+)", query)
         if match:
-            return match.group(1)
+            table_name = match.group(1)
+            return f"{prefix}_{table_name}"
 
         match = re.search(r"update\s+([a-zA-Z0-9_]+)", query)
         if match:
-            return match.group(1)
+            table_name = match.group(1)
+            return f"{prefix}_{table_name}"
 
         match = re.search(r"delete\s+from\s+([a-zA-Z0-9_]+)", query)
         if match:
-            return match.group(1)
+            table_name = match.group(1)
+            return f"{prefix}_{table_name}"
 
         raise ValueError(f"Unable to determine table name in query: {query}")
 
