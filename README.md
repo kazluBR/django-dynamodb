@@ -1,2 +1,66 @@
 # django-dynamodb-backend
-DynamoDB Backend for Django
+
+An experimental Django database backend for Amazon DynamoDB. The goal is a
+real backend, used through Django models and the ORM with no changes in the
+other application layers, instead of a separate DynamoDB model layer.
+
+## Status: experimental prototype
+
+This is not production ready and not yet an installable package. The backend
+currently lives inside the sample project in `sample/django_dynamodb/`, and
+only a small subset of operations works: table creation, inserts and simple
+equality selects through a prototype cursor. Updates and deletes raise
+`NotImplementedError`, and several schema operations are still placeholders.
+Do not use it for real data yet.
+
+## Configuration
+
+Point `DATABASES` at the backend. No credentials go in settings: boto3
+resolves them through its default credential chain (environment variables,
+shared config or credentials files, a named profile, or an IAM role). The
+backend refuses `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys in
+`DATABASES` so keys cannot end up committed to source control.
+
+```python
+DATABASES = {
+    "default": {
+        "ENGINE": "django_dynamodb",
+        "PREFIX_NAME": "sample",
+        "REGION": "us-east-1",
+        # Optional, for DynamoDB Local or another local endpoint:
+        # "ENDPOINT_URL": "http://localhost:8000",
+        # Optional, to select a profile from the shared AWS config:
+        # "PROFILE_NAME": "my-profile",
+    }
+}
+```
+
+`REGION`, `ENDPOINT_URL` and `PROFILE_NAME` can also be given through the
+standard `OPTIONS` dict as `region_name`, `endpoint_url` and `profile_name`.
+
+For local development against DynamoDB Local, set the endpoint and provide
+fake credentials through environment variables, for example in PowerShell:
+
+```powershell
+$env:DYNAMODB_ENDPOINT_URL = "http://localhost:8000"
+$env:AWS_ACCESS_KEY_ID = "fake"
+$env:AWS_SECRET_ACCESS_KEY = "fake"
+$env:AWS_REGION = "us-east-1"
+python manage.py check
+```
+
+The sample project in `sample/` reads `DYNAMODB_ENDPOINT_URL`, `AWS_REGION`
+and `DJANGO_SECRET_KEY` from the environment.
+
+## Security note
+
+Never commit AWS credentials or a real Django `SECRET_KEY` to this
+repository. An AWS access key was committed in the sample settings in an
+early prototype commit. Removing it from the current code does not revoke
+it: that key must be revoked or rotated in IAM, and it remains in the git
+history until the history is rewritten. Treat any credential that has been
+committed as compromised.
+
+## License
+
+BSD 3-Clause. See `LICENSE`.

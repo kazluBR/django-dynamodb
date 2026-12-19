@@ -1,3 +1,4 @@
+from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import BaseDatabaseWrapper
 from .operations import DatabaseOperations
 from .client import DatabaseClient
@@ -51,13 +52,42 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         self.connection = None
 
     def get_connection_params(self):
-        return {
-            "region_name": self.settings_dict.get("REGION", "us-east-1"),
-            "aws_access_key_id": self.settings_dict.get("AWS_ACCESS_KEY_ID"),
-            "aws_secret_access_key": self.settings_dict.get("AWS_SECRET_ACCESS_KEY"),
-        }
+        # Credentials are deliberately not accepted here. boto3 resolves
+        # them through its default credential chain: environment
+        # variables, shared config/credentials files (optionally via a
+        # named profile), or an IAM role. Keeping keys out of Django
+        # settings prevents them from being committed to source control.
+        for legacy_key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+            if self.settings_dict.get(legacy_key):
+                raise ImproperlyConfigured(
+                    f"{legacy_key} must not be set in DATABASES. Provide "
+                    "credentials through the default boto3 credential "
+                    "chain instead (environment variables, a named "
+                    "profile, or an IAM role)."
+                )
+        options = self.settings_dict.get("OPTIONS") or {}
+        params = {}
+        region = options.get("region_name") or self.settings_dict.get("REGION")
+        if region:
+            params["region_name"] = region
+        endpoint_url = options.get("endpoint_url") or self.settings_dict.get(
+            "ENDPOINT_URL"
+        )
+        if endpoint_url:
+            params["endpoint_url"] = endpoint_url
+        profile_name = options.get("profile_name") or self.settings_dict.get(
+            "PROFILE_NAME"
+        )
+        if profile_name:
+            params["profile_name"] = profile_name
+        return params
 
     def get_new_connection(self, conn_params):
+        conn_params = dict(conn_params)
+        profile_name = conn_params.pop("profile_name", None)
+        if profile_name:
+            session = boto3.Session(profile_name=profile_name)
+            return session.resource("dynamodb", **conn_params)
         return boto3.resource("dynamodb", **conn_params)
 
     def _set_autocommit(self, autocommit):
