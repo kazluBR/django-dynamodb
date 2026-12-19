@@ -29,7 +29,8 @@ import logging
 from decimal import Decimal
 
 from boto3.dynamodb.conditions import Key
-from django.db import NotSupportedError
+from botocore.exceptions import ClientError
+from django.db import IntegrityError, NotSupportedError
 from django.db.models import Count
 from django.db.models.expressions import Col, OrderBy
 from django.db.models.lookups import Lookup
@@ -138,6 +139,42 @@ def _apply_lookup(lookup_name, value, rhs):
     raise NotSupportedError(
         f"Lookup {lookup_name!r} is not supported by the DynamoDB spike compiler."
     )
+
+
+def _validate_count(aggregate, model):
+    """Only Count('*') and Count(pk) are honest in the spike.
+
+    Count with distinct, with a filter, or over a nullable field has
+    different semantics from counting rows, so it refuses explicitly
+    until Phase 3 implements it properly.
+    """
+    if not isinstance(aggregate, Count):
+        raise NotSupportedError(
+            f"Aggregate {type(aggregate).__name__} is not supported "
+            "by the spike; only Count is."
+        )
+    if aggregate.distinct:
+        raise NotSupportedError(
+            "Count(distinct=True) is not supported by the spike yet."
+        )
+    if aggregate.filter is not None:
+        raise NotSupportedError(
+            "Count(filter=...) is not supported by the spike yet."
+        )
+    source = aggregate.get_source_expressions()[0]
+    if isinstance(source, Col) and source.target.column != model._meta.pk.column:
+        raise NotSupportedError(
+            "Count over a field other than the primary key is not "
+            "supported by the spike yet, because nullable fields count "
+            "only non-null values."
+        )
+    if not isinstance(source, Col) and source != "*":
+        # Star expression for Count('*'); anything else is unsupported.
+        if type(source).__name__ != "Star":
+            raise NotSupportedError(
+                "Only Count('*') and Count of the primary key are "
+                "supported by the spike."
+            )
 
 
 class _WhereEvaluator:
@@ -282,6 +319,12 @@ class SQLCompiler(BaseSQLCompiler):
             raise NotSupportedError(
                 "Grouped aggregation is not supported by the spike."
             )
+        if query.select_for_update:
+            raise NotSupportedError(
+                "select_for_update() is not supported by the DynamoDB "
+                "backend yet; pessimistic locking has no DynamoDB "
+                "equivalent and must never be silently ignored."
+            )
         model = query.model
         base_alias = query.get_initial_alias()
         resource = _resource(self.connection)
@@ -373,11 +416,7 @@ class SQLCompiler(BaseSQLCompiler):
                 "Only a single Count aggregate is supported by the spike."
             )
         (aggregate,) = annotations.values()
-        if not isinstance(aggregate, Count):
-            raise NotSupportedError(
-                f"Aggregate {type(aggregate).__name__} is not supported "
-                "by the spike; only Count is."
-            )
+        _validate_count(aggregate, self.query.model)
         return len(self._fetch_items())
 
     def execute_sql(self, result_type=MULTI, chunked_fetch=False,
@@ -501,11 +540,7 @@ class SQLAggregateCompiler(SQLCompiler):
                 "Only a single Count aggregate is supported by the spike."
             )
         (aggregate,) = annotations.values()
-        if not isinstance(aggregate, Count):
-            raise NotSupportedError(
-                f"Aggregate {type(aggregate).__name__} is not supported "
-                "by the spike; only Count is."
-            )
+        _validate_count(aggregate, self.query.model)
         inner_query = self.query.inner_query
         inner_compiler = SQLCompiler(inner_query, self.connection, self.using)
         count = len(inner_compiler._fetch_items())
@@ -536,7 +571,36 @@ class SQLInsertCompiler(BaseInsertCompiler):
         )
         return int(response["Attributes"]["value"])
 
+    def _advance_counter(self, model, pk_value):
+        """Keep the auto-PK counter ahead of an explicit numeric PK."""
+        if not isinstance(pk_value, int):
+            return
+        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        counter_table_name = (
+            f"{prefix}_{COUNTER_TABLE_SUFFIX}" if prefix else COUNTER_TABLE_SUFFIX
+        )
+        resource = _resource(self.connection)
+        table = resource.Table(counter_table_name)
+        try:
+            table.update_item(
+                Key={"name": table_name_for(self.connection, model)},
+                UpdateExpression="SET #value = :pk",
+                ConditionExpression=(
+                    "attribute_not_exists(#value) OR #value < :pk"
+                ),
+                ExpressionAttributeNames={"#value": "value"},
+                ExpressionAttributeValues={":pk": pk_value},
+            )
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+
     def execute_sql(self, returning_fields=None):
+        if getattr(self.query, "on_conflict", None):
+            raise NotSupportedError(
+                "on_conflict insert options (ignore_conflicts, "
+                "update_conflicts) are not supported by the spike yet."
+            )
         model = self.query.model
         resource = _resource(self.connection)
         table = resource.Table(table_name_for(self.connection, model))
@@ -558,7 +622,24 @@ class SQLInsertCompiler(BaseInsertCompiler):
                         "supported for auto primary keys in the spike."
                     )
                 item[pk_field.column] = self._next_pk(model)
-            table.put_item(Item=item)
+            else:
+                self._advance_counter(model, item[pk_field.column])
+            try:
+                table.put_item(
+                    Item=item,
+                    ConditionExpression="attribute_not_exists(#pk)",
+                    ExpressionAttributeNames={"#pk": pk_field.column},
+                )
+            except ClientError as error:
+                if (
+                    error.response["Error"]["Code"]
+                    == "ConditionalCheckFailedException"
+                ):
+                    raise IntegrityError(
+                        f"Duplicate primary key {item[pk_field.column]!r} "
+                        f"for {model._meta.label}."
+                    ) from error
+                raise
             if returning_fields:
                 rows.append(
                     tuple(

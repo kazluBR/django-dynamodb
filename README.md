@@ -14,14 +14,20 @@ tree directly, with no SQL generated or parsed. Proven so far, with tests:
 create, get by primary key, filter by indexed and non-indexed fields,
 filter traversing a foreign key, reverse relations through a GSI,
 order_by, slicing, count, and select_related through BatchGetItem.
-Updates, deletes, annotations other than Count, distinct and grouped
-aggregation refuse explicitly with `NotSupportedError`. Schema operations
+Updates, deletes, annotations other than a plain Count, distinct,
+grouped aggregation and `select_for_update()` refuse explicitly with
+`NotSupportedError`, and inserts are conditional writes that never
+overwrite an existing primary key. Schema operations
 and migrations are still placeholders. See `docs/compiler-spike.md` for
 what the spike proved and what it did not.
 
 Do not use it for real data yet.
 
 ## Running the tests
+
+Declared Django support is 5.2 LTS and 6.1, with 6.1 as the
+development reference. The suite is validated on Django 6.1.4 and
+5.2.20 with Python 3.12.
 
 From the repository root, with Django, boto3 and moto installed:
 

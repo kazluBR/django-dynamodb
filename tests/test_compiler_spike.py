@@ -46,7 +46,8 @@ if not settings.configured:
     django.setup()
 
 import boto3
-from django.db import NotSupportedError, connection, models
+from django.db import IntegrityError, NotSupportedError, connection, models
+from django.db.models import Count, Q
 
 
 class Author(models.Model):
@@ -214,6 +215,48 @@ class CompilerSpikeTests(unittest.TestCase):
             connection.last_query_plan["select_related"], "batch_get_item"
         )
         self.assertEqual(connection.last_query_plan["batch_get_keys"], 2)
+
+    def test_count_variations_refuse_explicitly(self):
+        # Count('*') and Count(pk) are honest row counts in the spike.
+        self.assertEqual(
+            Book.objects.aggregate(c=Count("*"))["c"], 3
+        )
+        self.assertEqual(
+            Book.objects.aggregate(c=Count("id"))["c"], 3
+        )
+        # Variations with different semantics must refuse, not miscount.
+        with self.assertRaises(NotSupportedError):
+            Book.objects.aggregate(c=Count("author", distinct=True))
+        with self.assertRaises(NotSupportedError):
+            Book.objects.aggregate(c=Count("id", filter=Q(pages__gt=100)))
+        with self.assertRaises(NotSupportedError):
+            Book.objects.aggregate(c=Count("author"))
+
+    def test_select_for_update_refuses_explicitly(self):
+        with self.assertRaises(NotSupportedError):
+            list(Book.objects.select_for_update())
+
+    def test_insert_does_not_overwrite_existing_pk(self):
+        with self.assertRaises(IntegrityError):
+            Book.objects.create(
+                id=self.book_a.pk, title="Overwrite", pages=1, author=self.ada
+            )
+        book = Book.objects.get(pk=self.book_a.pk)
+        self.assertEqual(book.title, "Notes on the Analytical Engine")
+
+    def test_explicit_pk_advances_auto_counter(self):
+        explicit = Book.objects.create(
+            id=1000, title="Explicit", pages=10, author=self.ada
+        )
+        auto = Book.objects.create(title="Auto", pages=10, author=self.ada)
+        self.assertGreater(auto.pk, explicit.pk)
+
+    def test_on_conflict_options_refuse_explicitly(self):
+        with self.assertRaises(NotSupportedError):
+            Book.objects.bulk_create(
+                [Book(title="Bulk", pages=1, author=self.ada)],
+                ignore_conflicts=True,
+            )
 
     def test_unsupported_operations_refuse_explicitly(self):
         with self.assertRaises(NotSupportedError):

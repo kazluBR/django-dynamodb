@@ -82,6 +82,56 @@ so tests assert the path, not just the result.
   these details can change between Django versions. Supported Django
   versions must be declared and tested in CI.
 
+## Version evidence
+
+The spike was first validated on Django 4.2.30, the line the sample
+project was generated with. That line is out of support and is not a
+support promise. After the version policy decision, the same suite
+was run unchanged on the declared matrix edges available here:
+
+- Django 6.1.4, Python 3.12: 21 tests passing, including against a
+  local DynamoDB API endpoint with fake credentials.
+- Django 5.2.20 LTS, Python 3.12: 21 tests passing.
+
+No code changes were needed between 4.2, 5.2 and 6.1 for the spike
+surface, which is a good sign for the internal compiler API, not a
+guarantee. The full CI matrix is a packaging task (Task 1.1).
+
+## Assumptions the spike does not prove
+
+- **Schema is provisioned by hand.** The tests create the tables, the
+  `<column>-index` GSI for the foreign key and the counters table via
+  boto3, following the naming convention the backend assumes:
+  `<prefix>_<db_table>` tables, partition key named after the primary
+  key column, one GSI per foreign key. Migrations creating that
+  schema are Phase 4, and automatic GSI creation is Phase 2. If a
+  foreign key GSI does not exist, the Query path fails at runtime.
+- **Eventual consistency is invisible in tests.** GetItem and GSI
+  Query use eventually consistent reads as written, and moto does not
+  reproduce propagation delay. On real DynamoDB, a create followed by
+  a foreign key filter may briefly miss the new item, and GSI reads
+  are never strongly consistent. The consistency policy is a Task 0.3
+  decision.
+- **Scan and count load items into memory.** Scan pagination is
+  correct, but all items are accumulated before filtering, ordering,
+  slicing or counting, and count reads items instead of using a
+  reduced projection. Correct for a spike, not a default behavior
+  without set limits, strict mode and telemetry.
+- **Type coverage is narrow.** Two models exercise CharField,
+  IntegerField, ForeignKey and auto primary keys. Dates, datetimes,
+  Decimal, UUID, JSON, boolean, natural and UUID primary keys are
+  unproven, and type conversion is minimal.
+
+## Honesty fixes after review
+
+An independent review found cases where the spike would silently
+return wrong results or fake a guarantee. Those now refuse or fail
+explicitly, with tests: Count with distinct, filter or a non-PK field;
+`select_for_update()`; insert overwriting an existing primary key
+(now a conditional write raising `IntegrityError`, with the auto-PK
+counter advanced past explicit numeric PKs); and `on_conflict` insert
+options.
+
 ## Verdict
 
 Continue. The central thesis holds: the query tree is a clean
