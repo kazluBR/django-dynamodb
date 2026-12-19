@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/4.2/ref/settings/
 """
 
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -20,7 +21,9 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/4.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = "django-insecure-+2n()w65gh5mfkgqh4uao3%sqhbp8=^^#8xhy86#tz339=n^hi"
+SECRET_KEY = os.environ.get(
+    "DJANGO_SECRET_KEY", "django-insecure-dev-only-do-not-use-in-production"
+)
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
@@ -73,13 +76,17 @@ WSGI_APPLICATION = "sample.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/4.2/ref/settings/#databases
 
+# Credentials are never stored in settings. The backend uses the default
+# boto3 credential chain (environment variables, shared config/profile, or
+# an IAM role). For DynamoDB Local, set DYNAMODB_ENDPOINT_URL (for example
+# http://localhost:8000) and provide fake AWS_ACCESS_KEY_ID and
+# AWS_SECRET_ACCESS_KEY environment variables.
 DATABASES = {
     "default": {
         "ENGINE": "django_dynamodb",
         "PREFIX_NAME": "sample",
-        "REGION": "us-east-1",
-        "AWS_ACCESS_KEY_ID": "AKIA4Q75D4FBUBVC553T",
-        "AWS_SECRET_ACCESS_KEY": "9qlGguvWaD4UgCjWztqVU91pnX+0VtxOm8D81n5K",
+        "REGION": os.environ.get("AWS_REGION", "us-east-1"),
+        "ENDPOINT_URL": os.environ.get("DYNAMODB_ENDPOINT_URL"),
     }
 }
 
