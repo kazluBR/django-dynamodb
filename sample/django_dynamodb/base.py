@@ -50,6 +50,9 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         self.features = self.features_class(self)
         self.introspection = self.introspection_class(self)
         self.connection = None
+        # Observability for the compiler spike: the access path chosen
+        # for the most recent query (get_item, gsi_query, scan, ...).
+        self.last_query_plan = None
 
     def get_connection_params(self):
         # Credentials are deliberately not accepted here. boto3 resolves
@@ -94,6 +97,13 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         pass
 
     def commit(self):
+        pass
+
+    def rollback(self):
+        # Transactions are not supported yet (supports_transactions is
+        # False); there is nothing to roll back. Buffered transactions
+        # are planned for a later phase, and this must become a real
+        # rollback or an explicit error then, never a silent fake.
         pass
 
     def close(self):

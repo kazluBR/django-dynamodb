@@ -7,11 +7,38 @@ other application layers, instead of a separate DynamoDB model layer.
 ## Status: experimental prototype
 
 This is not production ready and not yet an installable package. The backend
-currently lives inside the sample project in `sample/django_dynamodb/`, and
-only a small subset of operations works: table creation, inserts and simple
-equality selects through a prototype cursor. Updates and deletes raise
-`NotImplementedError`, and several schema operations are still placeholders.
+currently lives inside the sample project in `sample/django_dynamodb/`.
+
+A compiler spike now intercepts ORM queries by reading the Django query
+tree directly, with no SQL generated or parsed. Proven so far, with tests:
+create, get by primary key, filter by indexed and non-indexed fields,
+filter traversing a foreign key, reverse relations through a GSI,
+order_by, slicing, count, and select_related through BatchGetItem.
+Updates, deletes, annotations other than a plain Count, distinct,
+grouped aggregation and `select_for_update()` refuse explicitly with
+`NotSupportedError`, and inserts are conditional writes that never
+overwrite an existing primary key. Schema operations
+and migrations are still placeholders. See `docs/compiler-spike.md` for
+what the spike proved and what it did not.
+
 Do not use it for real data yet.
+
+## Running the tests
+
+Declared Django support is 5.2 LTS and 6.1, with 6.1 as the
+development reference. The suite is validated on Django 6.1.4 and
+5.2.20 with Python 3.12.
+
+From the repository root, with Django, boto3 and moto installed:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Without `DYNAMODB_ENDPOINT_URL` set, the tests run against moto
+in-process. With it set to a DynamoDB Local endpoint and fake AWS
+credentials in the environment, the same tests run against that
+endpoint.
 
 ## Configuration
 

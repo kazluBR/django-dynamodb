@@ -1,6 +1,10 @@
 from django.db.backends.base.operations import BaseDatabaseOperations
 
 class DatabaseOperations(BaseDatabaseOperations):
+    # The spike compiler reads the ORM query tree directly; no SQL is
+    # generated or parsed. See django_dynamodb/compiler.py.
+    compiler_module = "django_dynamodb.compiler"
+
     def quote_name(self, name):
         return name
 

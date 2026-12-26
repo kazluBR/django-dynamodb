@@ -7,3 +7,6 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     supports_subqueries = False
     supports_timezones = False
     has_bulk_insert = False
+    # The insert compiler returns the generated primary key.
+    can_return_columns_from_insert = True
+    uses_savepoints = False
