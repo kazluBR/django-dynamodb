@@ -1,0 +1,676 @@
+"""Spike compiler: translate the ORM query tree to DynamoDB operations.
+
+This module is the Task 0.2 spike. It proves that a Django database
+backend can intercept queries by replacing ``compiler_module`` and
+reading ``django.db.models.sql.Query`` objects (WhereNode trees, lookups,
+joins in ``alias_map``, ordering and slicing) instead of generating SQL
+and parsing it back. No SQL is generated or parsed anywhere here.
+
+Scope of the spike, deliberately narrow:
+
+- ``create`` through the insert compiler, with an atomic counter table
+  for auto primary keys.
+- ``get`` by primary key through GetItem.
+- ``filter`` by an indexed foreign key through a GSI Query (this is also
+  the reverse-relation path), and by non-indexed fields through a
+  paginated Scan with in-memory predicate evaluation.
+- ``filter`` traversing one foreign key (``author__name=...``) by
+  resolving matching related primary keys first.
+- ``order_by`` and slicing in memory, ``count`` as a Count annotation.
+- ``select_related`` for one level through BatchGetItem.
+
+Everything else raises ``NotSupportedError`` with an explicit message
+instead of silently returning wrong results. See
+``docs/compiler-spike.md`` for what the query tree exposes, what it does
+not, and the costs this design hides if left unguarded.
+"""
+
+import logging
+from decimal import Decimal
+
+from boto3.dynamodb.conditions import Key
+from botocore.exceptions import ClientError
+from django.db import IntegrityError, NotSupportedError
+from django.db.models import Count
+from django.db.models.expressions import Col, OrderBy
+from django.db.models.lookups import Lookup
+from django.db.models.sql.compiler import SQLCompiler as BaseSQLCompiler
+from django.db.models.sql.compiler import SQLInsertCompiler as BaseInsertCompiler
+from django.db.models.sql.constants import CURSOR, MULTI, NO_RESULTS, SINGLE
+from django.db.models.sql.where import WhereNode
+
+logger = logging.getLogger("django_dynamodb.compiler")
+
+COUNTER_TABLE_SUFFIX = "counters"
+
+
+def table_name_for(connection, model):
+    prefix = connection.settings_dict.get("PREFIX_NAME") or ""
+    db_table = model._meta.db_table
+    return f"{prefix}_{db_table}" if prefix else db_table
+
+
+def _resource(connection):
+    connection.ensure_connection()
+    return connection.connection
+
+
+def _to_dynamo(value):
+    if isinstance(value, float):
+        return Decimal(str(value))
+    return value
+
+
+def _from_dynamo(field, value):
+    if isinstance(value, Decimal):
+        internal = field.get_internal_type() if field is not None else None
+        if internal in ("AutoField", "BigAutoField", "SmallAutoField",
+                        "IntegerField", "BigIntegerField", "SmallIntegerField",
+                        "PositiveIntegerField", "PositiveBigIntegerField",
+                        "PositiveSmallIntegerField"):
+            return int(value)
+        if internal == "FloatField":
+            return float(value)
+        if value == value.to_integral_value():
+            return int(value)
+    return value
+
+
+def _scan_all(table):
+    items = []
+    kwargs = {}
+    while True:
+        response = table.scan(**kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            return items
+        kwargs["ExclusiveStartKey"] = last_key
+
+
+def _query_all(table, index_name, key_name, key_value):
+    items = []
+    kwargs = {
+        "IndexName": index_name,
+        "KeyConditionExpression": Key(key_name).eq(_to_dynamo(key_value)),
+    }
+    while True:
+        response = table.query(**kwargs)
+        items.extend(response.get("Items", []))
+        last_key = response.get("LastEvaluatedKey")
+        if not last_key:
+            return items
+        kwargs["ExclusiveStartKey"] = last_key
+
+
+def _apply_lookup(lookup_name, value, rhs):
+    if lookup_name == "isnull":
+        return (value is None) == bool(rhs)
+    if value is None:
+        return lookup_name == "exact" and rhs is None
+    if lookup_name == "exact":
+        return value == rhs
+    if lookup_name == "iexact":
+        return str(value).lower() == str(rhs).lower()
+    if lookup_name == "in":
+        return value in rhs
+    if lookup_name == "range":
+        return rhs[0] <= value <= rhs[1]
+    if lookup_name == "gt":
+        return value > rhs
+    if lookup_name == "gte":
+        return value >= rhs
+    if lookup_name == "lt":
+        return value < rhs
+    if lookup_name == "lte":
+        return value <= rhs
+    if lookup_name == "contains":
+        return rhs in value
+    if lookup_name == "icontains":
+        return str(rhs).lower() in str(value).lower()
+    if lookup_name == "startswith":
+        return str(value).startswith(str(rhs))
+    if lookup_name == "istartswith":
+        return str(value).lower().startswith(str(rhs).lower())
+    if lookup_name == "endswith":
+        return str(value).endswith(str(rhs))
+    if lookup_name == "iendswith":
+        return str(value).lower().endswith(str(rhs).lower())
+    raise NotSupportedError(
+        f"Lookup {lookup_name!r} is not supported by the DynamoDB spike compiler."
+    )
+
+
+def _validate_count(aggregate, model):
+    """Only Count('*') and Count(pk) are honest in the spike.
+
+    Count with distinct, with a filter, or over a nullable field has
+    different semantics from counting rows, so it refuses explicitly
+    until Phase 3 implements it properly.
+    """
+    if not isinstance(aggregate, Count):
+        raise NotSupportedError(
+            f"Aggregate {type(aggregate).__name__} is not supported "
+            "by the spike; only Count is."
+        )
+    if aggregate.distinct:
+        raise NotSupportedError(
+            "Count(distinct=True) is not supported by the spike yet."
+        )
+    if aggregate.filter is not None:
+        raise NotSupportedError(
+            "Count(filter=...) is not supported by the spike yet."
+        )
+    source = aggregate.get_source_expressions()[0]
+    if isinstance(source, Col) and source.target.column != model._meta.pk.column:
+        raise NotSupportedError(
+            "Count over a field other than the primary key is not "
+            "supported by the spike yet, because nullable fields count "
+            "only non-null values."
+        )
+    if not isinstance(source, Col) and source != "*":
+        # Star expression for Count('*'); anything else is unsupported.
+        if type(source).__name__ != "Star":
+            raise NotSupportedError(
+                "Only Count('*') and Count of the primary key are "
+                "supported by the spike."
+            )
+
+
+class _WhereEvaluator:
+    """Evaluate a WhereNode tree against DynamoDB items, in memory."""
+
+    def __init__(self, compiler):
+        self.compiler = compiler
+        self.query = compiler.query
+        self.base_alias = self.query.get_initial_alias()
+        self._related_pk_cache = {}
+
+    def matches(self, item):
+        return self._eval_node(self.query.where, item)
+
+    def _eval_node(self, node, item):
+        if not isinstance(node, WhereNode):
+            raise NotSupportedError(
+                f"Unsupported where node {type(node).__name__} in spike compiler."
+            )
+        results = []
+        for child in node.children:
+            if isinstance(child, WhereNode):
+                results.append(self._eval_node(child, item))
+            elif isinstance(child, Lookup):
+                results.append(self._eval_lookup(child, item))
+            else:
+                raise NotSupportedError(
+                    f"Unsupported where child {type(child).__name__} "
+                    "in spike compiler."
+                )
+        if not results:
+            result = True
+        elif node.connector == "OR":
+            result = any(results)
+        else:
+            result = all(results)
+        return not result if node.negated else result
+
+    def _rhs_value(self, lookup):
+        rhs = lookup.rhs
+        field = lookup.lhs.target
+        if hasattr(rhs, "pk"):
+            rhs = rhs.pk
+        try:
+            return field.get_prep_value(rhs)
+        except Exception:
+            return rhs
+
+    def _eval_lookup(self, lookup, item):
+        lhs = lookup.lhs
+        if not isinstance(lhs, Col):
+            raise NotSupportedError(
+                "Only plain field lookups are supported by the spike "
+                f"compiler, got {type(lhs).__name__}."
+            )
+        rhs = self._rhs_value(lookup)
+        if isinstance(rhs, (list, tuple)):
+            rhs = [getattr(v, "pk", v) for v in rhs]
+        if lhs.alias == self.base_alias:
+            value = _from_dynamo(lhs.target, item.get(lhs.target.column))
+            return _apply_lookup(lookup.lookup_name, value, rhs)
+        # Foreign key traversal, one level: resolve the related primary
+        # keys that match the lookup, then test this item's FK value.
+        matching_pks = self._related_matching_pks(lookup)
+        join = self.query.alias_map[lhs.alias]
+        own_value = _from_dynamo(join.join_field, item.get(join.join_field.column))
+        return own_value in matching_pks
+
+    def _related_matching_pks(self, lookup):
+        cache_key = id(lookup)
+        if cache_key in self._related_pk_cache:
+            return self._related_pk_cache[cache_key]
+        join = self.query.alias_map[lookup.lhs.alias]
+        if join.parent_alias != self.base_alias:
+            raise NotSupportedError(
+                "Only one level of foreign key traversal is supported "
+                "by the spike compiler."
+            )
+        related_model = join.join_field.related_model
+        resource = _resource(self.compiler.connection)
+        table = resource.Table(
+            table_name_for(self.compiler.connection, related_model)
+        )
+        rhs = self._rhs_value(lookup)
+        pk_column = related_model._meta.pk.column
+        matching = {
+            _from_dynamo(related_model._meta.pk, related_item.get(pk_column))
+            for related_item in _scan_all(table)
+            if _apply_lookup(
+                lookup.lookup_name,
+                _from_dynamo(
+                    lookup.lhs.target, related_item.get(lookup.lhs.target.column)
+                ),
+                rhs,
+            )
+        }
+        self._related_pk_cache[cache_key] = matching
+        return matching
+
+
+class SQLCompiler(BaseSQLCompiler):
+    """Read compiler for the spike. See module docstring for scope."""
+
+    def _record_plan(self, plan):
+        self.connection.last_query_plan = plan
+        logger.info("dynamodb query plan: %s", plan)
+
+    def _top_level_exact_lookups(self, base_alias):
+        """Exact lookups on the base table joined by AND at the top level."""
+        found = []
+
+        def visit(node):
+            if not isinstance(node, WhereNode) or node.negated:
+                return
+            if node.connector != "AND":
+                return
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    visit(child)
+                elif (
+                    isinstance(child, Lookup)
+                    and child.lookup_name == "exact"
+                    and isinstance(child.lhs, Col)
+                    and child.lhs.alias == base_alias
+                ):
+                    found.append(child)
+
+        visit(self.query.where)
+        return found
+
+    def _fetch_items(self):
+        """Fetch base-table items for this query, applying where/order/slice."""
+        query = self.query
+        if query.distinct:
+            raise NotSupportedError("distinct() is not supported by the spike.")
+        if query.combinator:
+            raise NotSupportedError(
+                f"Query combinator {query.combinator!r} is not supported "
+                "by the spike."
+            )
+        if query.group_by:
+            raise NotSupportedError(
+                "Grouped aggregation is not supported by the spike."
+            )
+        if query.select_for_update:
+            raise NotSupportedError(
+                "select_for_update() is not supported by the DynamoDB "
+                "backend yet; pessimistic locking has no DynamoDB "
+                "equivalent and must never be silently ignored."
+            )
+        model = query.model
+        base_alias = query.get_initial_alias()
+        resource = _resource(self.connection)
+        table_name = table_name_for(self.connection, model)
+        table = resource.Table(table_name)
+        pk_field = model._meta.pk
+        exact_lookups = self._top_level_exact_lookups(base_alias)
+
+        items = None
+        plan = {"table": table_name}
+        for lookup in exact_lookups:
+            if lookup.lhs.target.column == pk_field.column:
+                rhs = lookup.lhs.target.get_prep_value(
+                    getattr(lookup.rhs, "pk", lookup.rhs)
+                )
+                response = table.get_item(Key={pk_field.column: _to_dynamo(rhs)})
+                item = response.get("Item")
+                items = [item] if item else []
+                plan.update(path="get_item", key=pk_field.column)
+                break
+        if items is None:
+            for lookup in exact_lookups:
+                field = lookup.lhs.target
+                if getattr(field, "many_to_one", False):
+                    index_name = f"{field.column}-index"
+                    rhs = field.get_prep_value(getattr(lookup.rhs, "pk", lookup.rhs))
+                    items = _query_all(table, index_name, field.column, rhs)
+                    plan.update(path="gsi_query", index=index_name)
+                    break
+        if items is None:
+            items = _scan_all(table)
+            plan.update(path="scan")
+        self._record_plan(plan)
+
+        evaluator = _WhereEvaluator(self)
+        items = [item for item in items if evaluator.matches(item)]
+        items = self._apply_ordering(items)
+        if query.is_sliced:
+            items = items[query.low_mark:query.high_mark]
+        return items
+
+    def _apply_ordering(self, items):
+        ordering = list(self.query.order_by)
+        if not ordering and self.query.get_meta().ordering:
+            ordering = list(self.query.get_meta().ordering)
+        if not ordering:
+            return items
+        model = self.query.model
+        keys = []
+        for entry in ordering:
+            descending = False
+            if isinstance(entry, OrderBy):
+                if not hasattr(entry.expression, "name"):
+                    raise NotSupportedError(
+                        "Only field ordering is supported by the spike."
+                    )
+                name = entry.expression.name
+                descending = entry.descending
+            elif isinstance(entry, str):
+                name = entry
+                if name.startswith("-"):
+                    descending = True
+                    name = name[1:]
+                if name == "?":
+                    raise NotSupportedError(
+                        "Random ordering is not supported by the spike."
+                    )
+            else:
+                raise NotSupportedError(
+                    f"Unsupported ordering entry {entry!r} in spike compiler."
+                )
+            field = model._meta.get_field(name)
+            column = getattr(field, "column", name)
+            keys.append((column, field, descending))
+        for column, field, descending in reversed(keys):
+            items.sort(
+                key=lambda item, c=column, f=field: (
+                    item.get(c) is None,
+                    _from_dynamo(f, item.get(c)),
+                ),
+                reverse=descending,
+            )
+        return items
+
+    def _count_items(self):
+        annotations = self.query.annotation_select
+        if len(annotations) != 1:
+            raise NotSupportedError(
+                "Only a single Count aggregate is supported by the spike."
+            )
+        (aggregate,) = annotations.values()
+        _validate_count(aggregate, self.query.model)
+        return len(self._fetch_items())
+
+    def execute_sql(self, result_type=MULTI, chunked_fetch=False,
+                    chunk_size=2000):
+        if result_type == CURSOR:
+            raise NotSupportedError(
+                "Cursor results are not supported by the DynamoDB backend."
+            )
+        # QuerySet.count() arrives here as a Count annotation on a plain
+        # Query (no subquery) when the queryset is not sliced/distinct.
+        if self.query.annotation_select:
+            self.col_count = 1
+            count = self._count_items()
+            if result_type == SINGLE:
+                return (count,)
+            if result_type == NO_RESULTS:
+                return None
+            return [[(count,)]]
+        if self.query.annotations:
+            raise NotSupportedError(
+                "Annotations are not supported by the spike compiler."
+            )
+
+        self.setup_query()
+        items = self._fetch_items()
+        rows = self._build_rows(items)
+        if result_type == SINGLE:
+            return rows[0] if rows else None
+        if result_type == NO_RESULTS:
+            return None
+        # MULTI results are an iterable of chunks of rows; results_iter()
+        # flattens them with chain.from_iterable.
+        return [rows]
+
+    def _build_rows(self, items):
+        base_alias = self.query.get_initial_alias()
+        related_by_alias = self._fetch_related(items, base_alias)
+        rows = []
+        for item in items:
+            row = []
+            for entry in self.select:
+                col = entry[0]
+                if not isinstance(col, Col):
+                    raise NotSupportedError(
+                        "Only plain field columns are supported by the "
+                        f"spike compiler, got {type(col).__name__}."
+                    )
+                if col.alias == base_alias:
+                    source = item
+                else:
+                    join = self.query.alias_map[col.alias]
+                    fk_value = _from_dynamo(
+                        join.join_field, item.get(join.join_field.column)
+                    )
+                    source = related_by_alias.get(col.alias, {}).get(fk_value) or {}
+                row.append(_from_dynamo(col.target, source.get(col.target.column)))
+            rows.append(tuple(row))
+        return rows
+
+    def _fetch_related(self, items, base_alias):
+        """select_related support: one BatchGetItem per related table."""
+        related_aliases = []
+        for entry in self.select:
+            col = entry[0]
+            if isinstance(col, Col) and col.alias != base_alias:
+                if col.alias not in related_aliases:
+                    related_aliases.append(col.alias)
+        related_by_alias = {}
+        for alias in related_aliases:
+            join = self.query.alias_map[alias]
+            if join.parent_alias != base_alias:
+                raise NotSupportedError(
+                    "Nested select_related is not supported by the spike."
+                )
+            related_model = join.join_field.related_model
+            pk_column = related_model._meta.pk.column
+            ids = []
+            for item in items:
+                value = _from_dynamo(
+                    join.join_field, item.get(join.join_field.column)
+                )
+                if value is not None and value not in ids:
+                    ids.append(value)
+            fetched = {}
+            if ids:
+                resource = _resource(self.connection)
+                table_name = table_name_for(self.connection, related_model)
+                # BatchGetItem accepts at most 100 keys per request.
+                for start in range(0, len(ids), 100):
+                    chunk = ids[start:start + 100]
+                    response = resource.batch_get_item(
+                        RequestItems={
+                            table_name: {
+                                "Keys": [{pk_column: _to_dynamo(pk)} for pk in chunk]
+                            }
+                        }
+                    )
+                    for related_item in response.get("Responses", {}).get(
+                        table_name, []
+                    ):
+                        key = _from_dynamo(
+                            related_model._meta.pk, related_item.get(pk_column)
+                        )
+                        fetched[key] = related_item
+                plan = dict(getattr(self.connection, "last_query_plan", {}) or {})
+                plan["select_related"] = "batch_get_item"
+                plan["batch_get_keys"] = len(ids)
+                self._record_plan(plan)
+            related_by_alias[alias] = fetched
+        return related_by_alias
+
+
+class SQLAggregateCompiler(SQLCompiler):
+    """Aggregate over a subquery, e.g. count() on a sliced queryset."""
+
+    def execute_sql(self, result_type=MULTI, chunked_fetch=False,
+                    chunk_size=2000):
+        annotations = self.query.annotation_select
+        if len(annotations) != 1:
+            raise NotSupportedError(
+                "Only a single Count aggregate is supported by the spike."
+            )
+        (aggregate,) = annotations.values()
+        _validate_count(aggregate, self.query.model)
+        inner_query = self.query.inner_query
+        inner_compiler = SQLCompiler(inner_query, self.connection, self.using)
+        count = len(inner_compiler._fetch_items())
+        self.col_count = 1
+        if result_type == SINGLE:
+            return (count,)
+        if result_type == NO_RESULTS:
+            return None
+        return [[(count,)]]
+
+
+class SQLInsertCompiler(BaseInsertCompiler):
+    """Insert compiler: PutItem per object, atomic counter for auto PKs."""
+
+    def _next_pk(self, model):
+        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        counter_table_name = (
+            f"{prefix}_{COUNTER_TABLE_SUFFIX}" if prefix else COUNTER_TABLE_SUFFIX
+        )
+        resource = _resource(self.connection)
+        table = resource.Table(counter_table_name)
+        response = table.update_item(
+            Key={"name": table_name_for(self.connection, model)},
+            UpdateExpression="ADD #value :one",
+            ExpressionAttributeNames={"#value": "value"},
+            ExpressionAttributeValues={":one": 1},
+            ReturnValues="UPDATED_NEW",
+        )
+        return int(response["Attributes"]["value"])
+
+    def _advance_counter(self, model, pk_value):
+        """Keep the auto-PK counter ahead of an explicit numeric PK."""
+        if not isinstance(pk_value, int):
+            return
+        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        counter_table_name = (
+            f"{prefix}_{COUNTER_TABLE_SUFFIX}" if prefix else COUNTER_TABLE_SUFFIX
+        )
+        resource = _resource(self.connection)
+        table = resource.Table(counter_table_name)
+        try:
+            table.update_item(
+                Key={"name": table_name_for(self.connection, model)},
+                UpdateExpression="SET #value = :pk",
+                ConditionExpression=(
+                    "attribute_not_exists(#value) OR #value < :pk"
+                ),
+                ExpressionAttributeNames={"#value": "value"},
+                ExpressionAttributeValues={":pk": pk_value},
+            )
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+
+    def execute_sql(self, returning_fields=None):
+        if getattr(self.query, "on_conflict", None):
+            raise NotSupportedError(
+                "on_conflict insert options (ignore_conflicts, "
+                "update_conflicts) are not supported by the spike yet."
+            )
+        model = self.query.model
+        resource = _resource(self.connection)
+        table = resource.Table(table_name_for(self.connection, model))
+        rows = []
+        for obj in self.query.objs:
+            item = {}
+            for field in self.query.fields:
+                value = self.pre_save_val(field, obj)
+                value = self.prepare_value(field, value)
+                if value is not None:
+                    item[field.column] = _to_dynamo(value)
+            pk_field = model._meta.pk
+            if item.get(pk_field.column) is None:
+                if not getattr(pk_field, "auto_created", False) and not hasattr(
+                    pk_field, "get_pk_value_on_save"
+                ):
+                    raise NotSupportedError(
+                        "Insert without a primary key value is only "
+                        "supported for auto primary keys in the spike."
+                    )
+                item[pk_field.column] = self._next_pk(model)
+            else:
+                self._advance_counter(model, item[pk_field.column])
+            try:
+                table.put_item(
+                    Item=item,
+                    ConditionExpression="attribute_not_exists(#pk)",
+                    ExpressionAttributeNames={"#pk": pk_field.column},
+                )
+            except ClientError as error:
+                if (
+                    error.response["Error"]["Code"]
+                    == "ConditionalCheckFailedException"
+                ):
+                    raise IntegrityError(
+                        f"Duplicate primary key {item[pk_field.column]!r} "
+                        f"for {model._meta.label}."
+                    ) from error
+                raise
+            if returning_fields:
+                rows.append(
+                    tuple(
+                        _from_dynamo(field, item.get(field.column))
+                        for field in returning_fields
+                    )
+                )
+        self._record_plan_insert(model)
+        return rows
+
+    def _record_plan_insert(self, model):
+        plan = {
+            "path": "put_item",
+            "table": table_name_for(self.connection, model),
+            "objects": len(self.query.objs),
+        }
+        self.connection.last_query_plan = plan
+        logger.info("dynamodb query plan: %s", plan)
+
+
+class SQLUpdateCompiler(SQLCompiler):
+    def execute_sql(self, result_type=MULTI, chunked_fetch=False,
+                    chunk_size=2000):
+        raise NotSupportedError(
+            "UPDATE is not implemented in the compiler spike (Phase 1)."
+        )
+
+
+class SQLDeleteCompiler(SQLCompiler):
+    def execute_sql(self, result_type=MULTI, chunked_fetch=False,
+                    chunk_size=2000):
+        raise NotSupportedError(
+            "DELETE is not implemented in the compiler spike (Phase 1)."
+        )
