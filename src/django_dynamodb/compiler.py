@@ -256,7 +256,12 @@ class _WhereEvaluator:
             if isinstance(child, WhereNode):
                 results.append(self._eval_node(child, item))
             elif isinstance(child, Lookup):
-                results.append(self._eval_lookup(child, item))
+                if not hasattr(child.lhs, "target"):
+                    # Having clause on an annotation; evaluated
+                    # after grouping, not per item.
+                    results.append(True)
+                else:
+                    results.append(self._eval_lookup(child, item))
             else:
                 raise NotSupportedError(
                     f"Unsupported where child {type(child).__name__} "
@@ -463,6 +468,12 @@ def _eval_q(q, model, item):
     for child in q.children:
         if hasattr(child, "children"):
             results.append(_eval_q(child, model, item))
+        elif isinstance(child, Lookup):
+            field = child.lhs.target
+            value = _from_dynamo(field, item.get(field.column))
+            results.append(
+                _apply_lookup(child.lookup_name, value, child.rhs)
+            )
         else:
             key, rhs = child
             parts = key.split("__")
@@ -573,7 +584,7 @@ class SQLCompiler(BaseSQLCompiler):
         visit(self.query.where)
         return found
 
-    def _fetch_items(self):
+    def _fetch_items(self, for_aggregation=False):
         """Fetch base-table items for this query, applying where/order/slice."""
         query = self.query
         if query.distinct:
@@ -583,9 +594,9 @@ class SQLCompiler(BaseSQLCompiler):
                 f"Query combinator {query.combinator!r} is not supported "
                 "by the spike."
             )
-        if query.group_by:
+        if query.group_by and not for_aggregation:
             raise NotSupportedError(
-                "Grouped aggregation is not supported by the spike."
+                "Grouped aggregation requires the aggregate path."
             )
         if query.select_for_update:
             raise NotSupportedError(
@@ -674,6 +685,8 @@ class SQLCompiler(BaseSQLCompiler):
         items = self._apply_overlay(items, table_name)
         evaluator = _WhereEvaluator(self)
         items = [item for item in items if evaluator.matches(item)]
+        if for_aggregation:
+            return items
         items = self._apply_ordering(items)
         if query.is_sliced:
             items = items[query.low_mark:query.high_mark]
@@ -843,18 +856,35 @@ class SQLCompiler(BaseSQLCompiler):
             )
         # QuerySet.count() arrives here as a Count annotation on a plain
         # Query (no subquery) when the queryset is not sliced/distinct.
-        if self.query.annotation_select:
-            self.col_count = 1
-            count = self._count_items()
+        if self.query.annotations:
+            self.setup_query()
+            rows = self._execute_aggregate()
             if result_type == SINGLE:
-                return (count,)
+                return rows[0] if rows else None
             if result_type == NO_RESULTS:
                 return None
-            return [[(count,)]]
-        if self.query.annotations:
-            raise NotSupportedError(
-                "Annotations are not supported by the spike compiler."
-            )
+            return [rows]
+        if self.query.annotation_select:
+            annotations = self.query.annotation_select
+            only = next(iter(annotations.values())) if len(annotations) == 1 else None
+            if only is not None and (
+                isinstance(only, Value)
+                or only.__class__.__name__ == "Count"
+            ):
+                self.col_count = 1
+                count = self._count_items()
+                if result_type == SINGLE:
+                    return (count,)
+                if result_type == NO_RESULTS:
+                    return None
+                return [[(count,)]]
+            self.setup_query()
+            rows = self._execute_aggregate(single=True)
+            if result_type == SINGLE:
+                return rows[0] if rows else None
+            if result_type == NO_RESULTS:
+                return None
+            return [rows]
 
         self.setup_query()
         items = self._fetch_items()
@@ -866,6 +896,188 @@ class SQLCompiler(BaseSQLCompiler):
         # MULTI results are an iterable of chunks of rows; results_iter()
         # flattens them with chain.from_iterable.
         return [rows]
+
+    # -- aggregation (Task 4.1) ----------------------------------
+    def _aggregate_value(self, expression, items, group_item):
+        name = expression.__class__.__name__
+        if name not in ("Count", "Sum", "Avg", "Min", "Max"):
+            raise NotSupportedError(
+                f"Aggregate {name} is not supported by the "
+                "DynamoDB backend."
+            )
+        source = expression.source_expressions[0]
+        base_alias = self.query.get_initial_alias()
+        values = []
+        if isinstance(source, Col) and source.alias != base_alias:
+            # Reverse relation, e.g. Author.annotate(Count("book")).
+            join = self.query.alias_map[source.alias]
+            related_model = source.target.model
+            prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+            table_name = related_model._meta.db_table
+            if prefix:
+                table_name = f"{prefix}_{table_name}"
+            table = _resource(self.connection).Table(table_name)
+            fk_column = getattr(join.join_field, "column", None) or join.join_field.field.column
+            pk_value = group_item.get(self.query.model._meta.pk.column)
+            related = _query_all(
+                table, f"{fk_column}-index", fk_column, pk_value
+            )
+            values = [item.get(source.target.column) for item in related]
+        elif isinstance(source, Col):
+            field = source.target
+            values = [
+                _from_dynamo(field, item.get(field.column))
+                for item in items
+            ]
+        else:
+            raise NotSupportedError(
+                "Aggregate over expressions is not supported yet."
+            )
+        filter_q = getattr(expression, "filter", None)
+        if filter_q is not None and not hasattr(filter_q, "children"):
+            filter_q = getattr(filter_q, "condition", None)
+        if filter_q is not None:
+            values = [
+                value for value, item in zip(values, items)
+                if _eval_q(filter_q, self.query.model, item)
+            ]
+        values = [value for value in values if value is not None]
+        if name == "Count":
+            if getattr(expression, "distinct", False):
+                return len(set(values))
+            return len(values)
+        if not values:
+            return None
+        if name == "Sum":
+            return sum(values)
+        if name == "Avg":
+            return sum(values) / len(values)
+        if name == "Min":
+            return min(values)
+        return max(values)
+
+    def _execute_aggregate(self, single=False):
+        options = self.connection.settings_dict.get("OPTIONS") or {}
+        limit = int(options.get("AGGREGATE_MAX_ITEMS", 10000))
+        items = self._fetch_items(for_aggregation=True)
+        if len(items) > limit:
+            raise NotSupportedError(
+                f"Aggregation over {len(items)} items exceeds "
+                f"AGGREGATE_MAX_ITEMS={limit}; narrow the query "
+                "or raise the configured limit."
+            )
+        annotations = self.query.annotation_select
+        if single:
+            group_item = items[0] if items else {}
+            return [tuple(
+                self._aggregate_value(expr, items, group_item)
+                for expr in annotations.values()
+            )]
+        # Group by the plain columns in select.
+        base_alias = self.query.get_initial_alias()
+        group_cols = [
+            entry[0] for entry in self.select
+            if isinstance(entry[0], Col) and entry[0].alias == base_alias
+        ]
+        groups = {}
+        order = []
+        for item in items:
+            key = tuple(
+                _from_dynamo(col.target, item.get(col.target.column))
+                for col in group_cols
+            )
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(item)
+        rows = []
+        for key in order:
+            group_items = groups[key]
+            computed = {
+                alias: self._aggregate_value(
+                    expr, group_items, group_items[0]
+                )
+                for alias, expr in annotations.items()
+            }
+            if not self._having_matches(computed):
+                continue
+            row = []
+            col_index = 0
+            for entry in self.select:
+                col = entry[0]
+                if isinstance(col, Col):
+                    row.append(key[col_index])
+                    col_index += 1
+                else:
+                    alias = entry[2]
+                    row.append(computed[alias])
+            rows.append((key, computed, tuple(row)))
+        rows = self._order_aggregate_rows(rows, group_cols)
+        result = [row for _, _, row in rows]
+        if self.query.is_sliced:
+            result = result[self.query.low_mark:self.query.high_mark]
+        return result
+
+    def _having_matches(self, computed):
+        def eval_node(node):
+            results = []
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    results.append(eval_node(child))
+                elif isinstance(child, Lookup) and not hasattr(
+                    child.lhs, "target"
+                ):
+                    # Match the annotation by expression type
+                    # and source; computed holds one per alias.
+                    value = None
+                    for alias, expr in (
+                        self.query.annotation_select.items()
+                    ):
+                        if str(expr) == str(child.lhs):
+                            value = computed[alias]
+                            break
+                    results.append(
+                        _apply_lookup(child.lookup_name, value, child.rhs)
+                    )
+                else:
+                    results.append(True)
+            if not results:
+                result = True
+            elif node.connector == "OR":
+                result = any(results)
+            else:
+                result = all(results)
+            return not result if node.negated else result
+
+        return eval_node(self.query.where)
+
+    def _order_aggregate_rows(self, rows, group_cols):
+        ordering = list(self.query.order_by)
+        if not ordering:
+            return rows
+        for entry in reversed(ordering):
+            descending = False
+            if isinstance(entry, OrderBy):
+                name = getattr(entry.expression, "name", None)
+                descending = entry.descending
+            else:
+                name = entry
+                if name.startswith("-"):
+                    descending = True
+                    name = name[1:]
+            def sort_key(row, name=name):
+                key, computed, _ = row
+                if name in computed:
+                    value = computed[name]
+                else:
+                    index = [
+                        col.target.name for col in group_cols
+                    ].index(name)
+                    value = key[index]
+                return (value is None, value)
+            rows.sort(key=sort_key, reverse=descending)
+        return rows
+
 
     def _build_rows(self, items):
         base_alias = self.query.get_initial_alias()
