@@ -60,3 +60,22 @@ class Edition(models.Model):
     class Meta:
         app_label = "testapp"
         db_table = "edition"
+
+
+class Member(models.Model):
+    email = models.EmailField(unique=True)
+    nickname = models.CharField(max_length=50, null=True, unique=True)
+    team = models.CharField(max_length=50)
+    seat = models.IntegerField()
+
+    class Meta:
+        app_label = "testapp"
+        db_table = "member"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["team", "seat"], name="unique_team_seat"
+            ),
+            models.CheckConstraint(
+                condition=models.Q(seat__gte=1), name="seat_positive"
+            ),
+        ]

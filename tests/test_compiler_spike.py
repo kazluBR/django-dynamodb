@@ -189,12 +189,25 @@ def _create_extra_tables(resource):
         ],
         BillingMode="PAY_PER_REQUEST",
     )
-    for name in ("spike_publisher", "spike_edition", "spike_edition_tags"):
+    for name, key_type in (("spike_member", "N"), ("spike_unique", "S")):
+        resource.create_table(
+            TableName=name,
+            KeySchema=[{"AttributeName": "id" if key_type == "N" else "key",
+                        "KeyType": "HASH"}],
+            AttributeDefinitions=[
+                {"AttributeName": "id" if key_type == "N" else "key",
+                 "AttributeType": key_type}
+            ],
+            BillingMode="PAY_PER_REQUEST",
+        )
+    for name in ("spike_publisher", "spike_edition", "spike_edition_tags",
+                 "spike_member", "spike_unique"):
         resource.Table(name).wait_until_exists()
 
 
 def _delete_extra_tables(resource):
-    for name in ("spike_publisher", "spike_edition", "spike_edition_tags"):
+    for name in ("spike_publisher", "spike_edition", "spike_edition_tags",
+                 "spike_member", "spike_unique"):
         try:
             resource.Table(name).delete()
             resource.Table(name).wait_until_not_exists()

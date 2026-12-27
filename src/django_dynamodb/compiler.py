@@ -313,6 +313,113 @@ class _WhereEvaluator:
         return matching
 
 
+UNIQUE_TABLE_SUFFIX = "unique"
+
+
+def _unique_specs(model):
+    """Unique declarations: field unique, unique_together, UniqueConstraint."""
+    specs = []
+    for field in model._meta.fields:
+        if getattr(field, "unique", False) and not field.primary_key:
+            specs.append((field.name, (field,)))
+    for fields in model._meta.unique_together:
+        specs.append(
+            ("_".join(fields),
+             tuple(model._meta.get_field(name) for name in fields))
+        )
+    for constraint in model._meta.constraints:
+        if constraint.__class__.__name__ == "UniqueConstraint" and not getattr(
+            constraint, "condition", None
+        ):
+            specs.append(
+                (constraint.name,
+                 tuple(model._meta.get_field(name)
+                       for name in constraint.fields))
+            )
+    return specs
+
+
+def _shadow_key(model, spec_name, fields, item):
+    values = []
+    for field in fields:
+        value = item.get(field.column)
+        if value is None:
+            # SQL semantics: NULLs are distinct, no shadow item.
+            return None
+        values.append(str(value))
+    return "|".join([model._meta.label, spec_name] + values)
+
+
+def _unique_table(connection):
+    prefix = connection.settings_dict.get("PREFIX_NAME") or ""
+    name = f"{prefix}_{UNIQUE_TABLE_SUFFIX}" if prefix else UNIQUE_TABLE_SUFFIX
+    return _resource(connection).Table(name)
+
+
+def _claim_shadows(connection, model, item):
+    """Conditional PutItem per unique spec; rollback on conflict."""
+    claimed = []
+    table = None
+    for spec_name, fields in _unique_specs(model):
+        key = _shadow_key(model, spec_name, fields, item)
+        if key is None:
+            continue
+        if table is None:
+            table = _unique_table(connection)
+        try:
+            table.put_item(
+                Item={"key": key},
+                ConditionExpression="attribute_not_exists(#k)",
+                ExpressionAttributeNames={"#k": "key"},
+            )
+            claimed.append(key)
+        except ClientError as error:
+            if error.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            _release_shadows(connection, claimed)
+            raise IntegrityError(
+                f"Duplicate value for unique constraint {spec_name!r} "
+                f"on {model._meta.label}."
+            ) from error
+    return claimed
+
+
+def _release_shadows(connection, keys):
+    if not keys:
+        return
+    table = _unique_table(connection)
+    for key in keys:
+        table.delete_item(Key={"key": key})
+
+
+def _check_constraints(model, item):
+    """CheckConstraint evaluated client-side before writing."""
+    for constraint in model._meta.constraints:
+        if constraint.__class__.__name__ != "CheckConstraint":
+            continue
+        if not _eval_q(constraint.condition, model, item):
+            raise IntegrityError(
+                f"Check constraint {constraint.name!r} violated "
+                f"on {model._meta.label}."
+            )
+
+
+def _eval_q(q, model, item):
+    results = []
+    for child in q.children:
+        if hasattr(child, "children"):
+            results.append(_eval_q(child, model, item))
+        else:
+            key, rhs = child
+            parts = key.split("__")
+            field = model._meta.get_field(parts[0])
+            lookup = parts[1] if len(parts) > 1 else "exact"
+            value = _from_dynamo(field, item.get(field.column))
+            results.append(_apply_lookup(lookup, value, rhs))
+    result = any(results) if q.connector == "OR" else all(results)
+    return not result if q.negated else result
+
+
 class SQLCompiler(BaseSQLCompiler):
     """Read compiler for the spike. See module docstring for scope."""
 
@@ -730,6 +837,8 @@ class SQLInsertCompiler(BaseInsertCompiler):
                 item[pk_field.column] = self._next_pk(model)
             else:
                 self._advance_counter(model, item[pk_field.column])
+            _check_constraints(model, item)
+            claimed = _claim_shadows(self.connection, model, item)
             try:
                 table.put_item(
                     Item=item,
@@ -737,6 +846,7 @@ class SQLInsertCompiler(BaseInsertCompiler):
                     ExpressionAttributeNames={"#pk": pk_field.column},
                 )
             except ClientError as error:
+                _release_shadows(self.connection, claimed)
                 if (
                     error.response["Error"]["Code"]
                     == "ConditionalCheckFailedException"
@@ -811,6 +921,39 @@ class SQLUpdateCompiler(SQLCompiler):
                 "REMOVE " + ", ".join(remove_names)
             )
         for item in items:
+            merged = dict(item)
+            for column, value in updates.items():
+                merged[column] = value
+            for column in removes:
+                merged.pop(column, None)
+            _check_constraints(model, merged)
+            old_keys = {
+                key
+                for spec_name, fields in _unique_specs(model)
+                if (key := _shadow_key(model, spec_name, fields, item))
+            }
+            new_keys = {
+                key
+                for spec_name, fields in _unique_specs(model)
+                if (key := _shadow_key(model, spec_name, fields, merged))
+            }
+            for key in new_keys - old_keys:
+                table_unique = _unique_table(self.connection)
+                try:
+                    table_unique.put_item(
+                        Item={"key": key},
+                        ConditionExpression="attribute_not_exists(#k)",
+                        ExpressionAttributeNames={"#k": "key"},
+                    )
+                except ClientError as error:
+                    if error.response["Error"]["Code"] != (
+                        "ConditionalCheckFailedException"
+                    ):
+                        raise
+                    raise IntegrityError(
+                        "Duplicate value for a unique constraint "
+                        f"on {model._meta.label}."
+                    ) from error
             kwargs = {
                 "Key": {pk_field.column: _to_dynamo(item[pk_field.column])},
                 "UpdateExpression": expression,
@@ -819,6 +962,7 @@ class SQLUpdateCompiler(SQLCompiler):
             if values:
                 kwargs["ExpressionAttributeValues"] = values
             table.update_item(**kwargs)
+            _release_shadows(self.connection, list(old_keys - new_keys))
         self._record_plan({
             "path": "update_item",
             "table": table_name_for(self.connection, model),
@@ -852,6 +996,14 @@ class SQLDeleteCompiler(SQLCompiler):
         for item in items:
             table.delete_item(
                 Key={pk_field.column: _to_dynamo(item[pk_field.column])}
+            )
+            _release_shadows(
+                self.connection,
+                [
+                    key
+                    for spec_name, fields in _unique_specs(model)
+                    if (key := _shadow_key(model, spec_name, fields, item))
+                ],
             )
         self._record_plan({
             "path": "delete_item",
