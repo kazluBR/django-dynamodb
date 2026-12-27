@@ -17,10 +17,13 @@ class HonestFeaturesTests(unittest.TestCase):
             "supports_json_field",
             "supports_foreign_keys",
             "supports_ignore_conflicts",
-            "has_bulk_insert",
             "supports_timezones",
         ]:
             self.assertFalse(getattr(self.features, flag), flag)
+
+    def test_bulk_insert_is_declared(self):
+        self.assertTrue(self.features.has_bulk_insert)
+        self.assertTrue(self.features.can_return_rows_from_bulk_insert)
 
     def test_insert_returning_pk_is_declared(self):
         self.assertTrue(self.features.can_return_columns_from_insert)

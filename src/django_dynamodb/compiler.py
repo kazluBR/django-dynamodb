@@ -32,7 +32,7 @@ from decimal import Decimal
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 from django.db import IntegrityError, NotSupportedError
-from django.db.models import Count, Value
+from django.db.models import Case, Count, Value
 from django.db.models.expressions import Col, OrderBy
 from django.db.models.lookups import Lookup
 from django.db.models.sql.compiler import SQLCompiler as BaseSQLCompiler
@@ -887,40 +887,78 @@ class SQLUpdateCompiler(SQLCompiler):
                     chunk_size=2000):
         model = self.query.model
         pk_field = model._meta.pk
-        updates = {}
-        removes = []
+        plain = {}
+        case_fields = {}
         for field, _model, value in self.query.values:
-            if hasattr(value, "resolve_expression"):
+            if isinstance(value, Case):
+                # bulk_update() sends Case(When(pk=..., then=Value)).
+                case_fields[field] = value
+            elif hasattr(value, "resolve_expression"):
                 raise NotSupportedError(
                     "Expression values in update() are not supported "
                     "by the DynamoDB backend yet."
                 )
-            prepared = field.get_prep_value(value)
-            if prepared is None:
-                removes.append(field.column)
             else:
-                updates[field.column] = _to_dynamo(prepared)
+                plain[field] = value
         items = self._fetch_items()
         resource = _resource(self.connection)
         table = resource.Table(table_name_for(self.connection, model))
-        names, values, clauses = {}, {}, []
-        for index, (column, value) in enumerate(updates.items()):
-            names[f"#c{index}"] = column
-            values[f":v{index}"] = value
-            clauses.append(f"#c{index} = :v{index}")
-        expression = ""
-        if clauses:
-            expression = "SET " + ", ".join(clauses)
-        if removes:
-            remove_names = []
-            for index, column in enumerate(removes):
-                key = f"#r{index}"
-                names[key] = column
-                remove_names.append(key)
-            expression = (expression + " " if expression else "") + (
-                "REMOVE " + ", ".join(remove_names)
-            )
         for item in items:
+            updates = {}
+            removes = []
+            values_by_field = dict(plain)
+            for field, case in case_fields.items():
+                for when in case.cases:
+                    matched = any(
+                        (
+                            isinstance(child, tuple)
+                            and child[0] in ("pk", "pk__exact")
+                            and _from_dynamo(
+                                pk_field, item.get(pk_field.column)
+                            ) == child[1]
+                        )
+                        or (
+                            isinstance(child, Lookup)
+                            and child.lhs.target.column == pk_field.column
+                            and _from_dynamo(
+                                pk_field, item.get(pk_field.column)
+                            ) == child.rhs
+                        )
+                        for child in when.condition.children
+                    )
+                    if matched:
+                        result = when.result
+                        values_by_field[field] = (
+                            result.value
+                            if isinstance(result, Value)
+                            else result
+                        )
+                        break
+            for field, value in values_by_field.items():
+                prepared = field.get_prep_value(value)
+                if prepared is None:
+                    removes.append(field.column)
+                else:
+                    updates[field.column] = _to_dynamo(prepared)
+            if not updates and not removes:
+                continue
+            names, values, clauses = {}, {}, []
+            for index, (column, value) in enumerate(updates.items()):
+                names[f"#c{index}"] = column
+                values[f":v{index}"] = value
+                clauses.append(f"#c{index} = :v{index}")
+            expression = ""
+            if clauses:
+                expression = "SET " + ", ".join(clauses)
+            if removes:
+                remove_names = []
+                for index, column in enumerate(removes):
+                    key = f"#r{index}"
+                    names[key] = column
+                    remove_names.append(key)
+                expression = (expression + " " if expression else "") + (
+                    "REMOVE " + ", ".join(remove_names)
+                )
             merged = dict(item)
             for column, value in updates.items():
                 merged[column] = value

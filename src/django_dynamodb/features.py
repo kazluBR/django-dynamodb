@@ -69,7 +69,8 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     supports_order_by_nulls_modifier = False
 
     # Writes.
-    has_bulk_insert = False
+    has_bulk_insert = True
+    can_return_rows_from_bulk_insert = True
     supports_ignore_conflicts = False
     can_return_columns_from_insert = True
     update_can_self_select = False
