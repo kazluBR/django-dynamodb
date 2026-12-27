@@ -43,9 +43,11 @@ class ComparativeQueryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        from django.apps import apps
+
         with connections["sqlite"].schema_editor() as editor:
-            editor.create_model(Author)
-            editor.create_model(Book)
+            for model in apps.get_app_config("testapp").get_models():
+                editor.create_model(model)
 
     def setUp(self):
         self.resource = _resource()

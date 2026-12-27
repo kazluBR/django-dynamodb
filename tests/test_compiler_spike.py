@@ -46,7 +46,7 @@ if not settings.configured:
                 "NAME": ":memory:",
             },
         },
-        INSTALLED_APPS=["django.contrib.contenttypes"],
+        INSTALLED_APPS=["django.contrib.contenttypes", "tests.testapp"],
     )
     django.setup()
 
@@ -55,40 +55,7 @@ from django.db import IntegrityError, NotSupportedError, connection, models
 from django.db.models import Count, Q
 
 
-class Author(models.Model):
-    name = models.CharField(max_length=100)
-
-    class Meta:
-        app_label = "spike"
-        db_table = "author"
-
-
-class Book(models.Model):
-    title = models.CharField(max_length=200)
-    pages = models.IntegerField()
-    author = models.ForeignKey(Author, on_delete=models.CASCADE)
-
-    class Meta:
-        app_label = "spike"
-        db_table = "book"
-
-
-class Tag(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    label = models.CharField(max_length=50)
-
-    class Meta:
-        app_label = "spike"
-        db_table = "tag"
-
-
-class Country(models.Model):
-    code = models.CharField(max_length=2, primary_key=True)
-    name = models.CharField(max_length=100)
-
-    class Meta:
-        app_label = "spike"
-        db_table = "country"
+from tests.testapp.models import Author, Book, Country, Tag
 
 
 _mock = None
@@ -171,11 +138,77 @@ def _delete_tables(resource):
             pass
 
 
+def _create_extra_tables(resource):
+    resource.create_table(
+        TableName="spike_publisher",
+        KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "N"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    resource.create_table(
+        TableName="spike_edition",
+        KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+        AttributeDefinitions=[
+            {"AttributeName": "id", "AttributeType": "N"},
+            {"AttributeName": "publisher_id", "AttributeType": "N"},
+            {"AttributeName": "editor_id", "AttributeType": "N"},
+        ],
+        GlobalSecondaryIndexes=[
+            {
+                "IndexName": "publisher_id-index",
+                "KeySchema": [{"AttributeName": "publisher_id", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+            },
+            {
+                "IndexName": "editor_id-index",
+                "KeySchema": [{"AttributeName": "editor_id", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+            },
+        ],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    resource.create_table(
+        TableName="spike_edition_tags",
+        KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+        AttributeDefinitions=[
+            {"AttributeName": "id", "AttributeType": "N"},
+            {"AttributeName": "edition_id", "AttributeType": "N"},
+            {"AttributeName": "tag_id", "AttributeType": "S"},
+        ],
+        GlobalSecondaryIndexes=[
+            {
+                "IndexName": "edition_id-index",
+                "KeySchema": [{"AttributeName": "edition_id", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+            },
+            {
+                "IndexName": "tag_id-index",
+                "KeySchema": [{"AttributeName": "tag_id", "KeyType": "HASH"}],
+                "Projection": {"ProjectionType": "ALL"},
+            },
+        ],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    for name in ("spike_publisher", "spike_edition", "spike_edition_tags"):
+        resource.Table(name).wait_until_exists()
+
+
+def _delete_extra_tables(resource):
+    for name in ("spike_publisher", "spike_edition", "spike_edition_tags"):
+        try:
+            resource.Table(name).delete()
+            resource.Table(name).wait_until_not_exists()
+        except resource.meta.client.exceptions.ResourceNotFoundException:
+            pass
+
+
 class CompilerSpikeTests(unittest.TestCase):
     def setUp(self):
         self.resource = _resource()
         _delete_tables(self.resource)
+        _delete_extra_tables(self.resource)
         _create_tables(self.resource)
+        _create_extra_tables(self.resource)
         self.ada = Author.objects.create(name="Ada Lovelace")
         self.alan = Author.objects.create(name="Alan Turing")
         self.book_a = Book.objects.create(
@@ -189,6 +222,7 @@ class CompilerSpikeTests(unittest.TestCase):
         )
 
     def tearDown(self):
+        _delete_extra_tables(self.resource)
         _delete_tables(self.resource)
 
     def test_create_assigns_primary_key(self):
