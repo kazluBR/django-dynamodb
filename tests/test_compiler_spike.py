@@ -17,6 +17,7 @@ AWS credentials in the environment, they run against that endpoint:
 
 import os
 import sys
+import uuid
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "sample"))
@@ -66,6 +67,24 @@ class Book(models.Model):
     class Meta:
         app_label = "spike"
         db_table = "book"
+
+
+class Tag(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    label = models.CharField(max_length=50)
+
+    class Meta:
+        app_label = "spike"
+        db_table = "tag"
+
+
+class Country(models.Model):
+    code = models.CharField(max_length=2, primary_key=True)
+    name = models.CharField(max_length=100)
+
+    class Meta:
+        app_label = "spike"
+        db_table = "country"
 
 
 _mock = None
@@ -121,12 +140,26 @@ def _create_tables(resource):
         AttributeDefinitions=[{"AttributeName": "name", "AttributeType": "S"}],
         BillingMode="PAY_PER_REQUEST",
     )
-    for name in ("spike_author", "spike_book", "spike_counters"):
+    resource.create_table(
+        TableName="spike_tag",
+        KeySchema=[{"AttributeName": "id", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "id", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    resource.create_table(
+        TableName="spike_country",
+        KeySchema=[{"AttributeName": "code", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "code", "AttributeType": "S"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    for name in ("spike_author", "spike_book", "spike_counters",
+                 "spike_tag", "spike_country"):
         resource.Table(name).wait_until_exists()
 
 
 def _delete_tables(resource):
-    for name in ("spike_author", "spike_book", "spike_counters"):
+    for name in ("spike_author", "spike_book", "spike_counters",
+                 "spike_tag", "spike_country"):
         try:
             resource.Table(name).delete()
             resource.Table(name).wait_until_not_exists()
@@ -258,9 +291,51 @@ class CompilerSpikeTests(unittest.TestCase):
                 ignore_conflicts=True,
             )
 
-    def test_unsupported_operations_refuse_explicitly(self):
+    def test_update_by_pk_and_filter(self):
+        changed = Book.objects.filter(pk=self.book_a.pk).update(pages=121)
+        self.assertEqual(changed, 1)
+        self.book_a.refresh_from_db()
+        self.assertEqual(self.book_a.pages, 121)
+        changed = Book.objects.filter(author=self.ada).update(pages=999)
+        self.assertEqual(changed, 2)
+
+    def test_save_existing_object_updates(self):
+        self.book_b.pages = 81
+        self.book_b.save()
+        self.book_b.refresh_from_db()
+        self.assertEqual(self.book_b.pages, 81)
+
+    def test_delete_by_pk_and_filter(self):
+        deleted, _ = Book.objects.filter(pk=self.book_b.pk).delete()
+        self.assertEqual(deleted, 1)
+        self.assertEqual(Book.objects.count(), 2)
+        self.book_a.delete()
+        self.assertEqual(Book.objects.count(), 1)
+
+    def test_update_expression_refuses_explicitly(self):
         with self.assertRaises(NotSupportedError):
-            Book.objects.filter(pk=self.book_a.pk).update(pages=1)
+            Book.objects.filter(pk=self.book_a.pk).update(
+                pages=models.F("pages") + 1
+            )
+
+    def test_uuid_primary_key_round_trip(self):
+        tag = Tag.objects.create(label="python")
+        self.assertIsInstance(tag.pk, uuid.UUID)
+        fetched = Tag.objects.get(pk=tag.pk)
+        self.assertEqual(fetched.label, "python")
+        tag.label = "django"
+        tag.save()
+        self.assertEqual(Tag.objects.get(pk=tag.pk).label, "django")
+        tag.delete()
+        self.assertEqual(Tag.objects.count(), 0)
+
+    def test_natural_primary_key_round_trip(self):
+        Country.objects.create(code="BR", name="Brasil")
+        self.assertEqual(Country.objects.get(pk="BR").name, "Brasil")
+        with self.assertRaises(IntegrityError):
+            Country.objects.create(code="BR", name="Duplicate")
+
+    def test_unsupported_operations_refuse_explicitly(self):
         with self.assertRaises(NotSupportedError):
             list(Book.objects.distinct())
         with self.assertRaises(NotSupportedError):
