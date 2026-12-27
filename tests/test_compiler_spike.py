@@ -320,8 +320,9 @@ class CompilerSpikeTests(unittest.TestCase):
             )["c"],
             2,
         )
-        with self.assertRaises(NotSupportedError):
-            Book.objects.aggregate(c=Count("author"))
+        self.assertEqual(
+            Book.objects.aggregate(c=Count("author"))["c"], 3
+        )
 
     def test_select_for_update_refuses_explicitly(self):
         with self.assertRaises(NotSupportedError):
