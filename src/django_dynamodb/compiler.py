@@ -25,6 +25,7 @@ instead of silently returning wrong results. See
 not, and the costs this design hides if left unguarded.
 """
 
+import datetime
 import logging
 import uuid
 from decimal import Decimal
@@ -61,14 +62,23 @@ def _to_dynamo(value):
         return Decimal(str(value))
     if isinstance(value, uuid.UUID):
         return str(value)
+    if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
+        return value.isoformat()
     return value
 
 
 def _from_dynamo(field, value):
     if isinstance(value, str) and field is not None:
         target = getattr(field, "target_field", field)
-        if target.get_internal_type() == "UUIDField":
+        internal = target.get_internal_type()
+        if internal == "UUIDField":
             return uuid.UUID(value)
+        if internal == "DateTimeField":
+            return datetime.datetime.fromisoformat(value)
+        if internal == "DateField":
+            return datetime.date.fromisoformat(value)
+        if internal == "TimeField":
+            return datetime.time.fromisoformat(value)
     if isinstance(value, Decimal):
         internal = field.get_internal_type() if field is not None else None
         if internal in ("AutoField", "BigAutoField", "SmallAutoField",
@@ -589,7 +599,11 @@ class SQLCompiler(BaseSQLCompiler):
                 raise NotSupportedError(
                     f"Unsupported ordering entry {entry!r} in spike compiler."
                 )
-            field = model._meta.get_field(name)
+            field = (
+                model._meta.pk
+                if name == "pk"
+                else model._meta.get_field(name)
+            )
             column = getattr(field, "column", name)
             if not self.query.standard_ordering:
                 # last() flips standard_ordering instead of the
