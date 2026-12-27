@@ -65,12 +65,10 @@ def _to_dynamo(value):
 
 
 def _from_dynamo(field, value):
-    if (
-        isinstance(value, str)
-        and field is not None
-        and field.get_internal_type() == "UUIDField"
-    ):
-        return uuid.UUID(value)
+    if isinstance(value, str) and field is not None:
+        target = getattr(field, "target_field", field)
+        if target.get_internal_type() == "UUIDField":
+            return uuid.UUID(value)
     if isinstance(value, Decimal):
         internal = field.get_internal_type() if field is not None else None
         if internal in ("AutoField", "BigAutoField", "SmallAutoField",
@@ -120,6 +118,10 @@ def _apply_lookup(lookup_name, value, rhs):
     if isinstance(rhs, (list, tuple)):
         rhs = [str(item) if isinstance(item, uuid.UUID) else item
                for item in rhs]
+    if isinstance(value, Decimal) and value == value.to_integral_value():
+        value = int(value)
+    if isinstance(rhs, Decimal) and rhs == rhs.to_integral_value():
+        rhs = int(rhs)
     if lookup_name == "isnull":
         return (value is None) == bool(rhs)
     if value is None:
@@ -256,7 +258,15 @@ class _WhereEvaluator:
         # keys that match the lookup, then test this item's FK value.
         matching_pks = self._related_matching_pks(lookup)
         join = self.query.alias_map[lhs.alias]
-        own_value = _from_dynamo(join.join_field, item.get(join.join_field.column))
+        if hasattr(join.join_field, "column"):
+            own_value = _from_dynamo(
+                join.join_field, item.get(join.join_field.column)
+            )
+        else:
+            # Reverse relation: the join field is the related
+            # model's FK pointing back at this model's PK.
+            pk_field = self.query.model._meta.pk
+            own_value = _from_dynamo(pk_field, item.get(pk_field.column))
         return own_value in matching_pks
 
     def _related_matching_pks(self, lookup):
@@ -269,15 +279,27 @@ class _WhereEvaluator:
                 "Only one level of foreign key traversal is supported "
                 "by the spike compiler."
             )
-        related_model = join.join_field.related_model
+        related_model = getattr(
+            join.join_field, "related_model", None
+        ) or join.join_field.field.model
         resource = _resource(self.compiler.connection)
         table = resource.Table(
             table_name_for(self.compiler.connection, related_model)
         )
         rhs = self._rhs_value(lookup)
-        pk_column = related_model._meta.pk.column
+        if hasattr(join.join_field, "column"):
+            match_field = related_model._meta.pk
+        else:
+            # Reverse/M2M join: collect the related rows' FK
+            # values pointing back at the base model.
+            match_field = next(
+                field
+                for field in related_model._meta.fields
+                if getattr(field, "related_model", None)
+                is self.query.model
+            )
         matching = {
-            _from_dynamo(related_model._meta.pk, related_item.get(pk_column))
+            _from_dynamo(match_field, related_item.get(match_field.column))
             for related_item in _scan_all(table)
             if _apply_lookup(
                 lookup.lookup_name,
@@ -565,7 +587,9 @@ class SQLCompiler(BaseSQLCompiler):
                 raise NotSupportedError(
                     "Nested select_related is not supported by the spike."
                 )
-            related_model = join.join_field.related_model
+            related_model = getattr(
+            join.join_field, "related_model", None
+        ) or join.join_field.field.model
             pk_column = related_model._meta.pk.column
             ids = []
             for item in items:
@@ -684,9 +708,10 @@ class SQLInsertCompiler(BaseInsertCompiler):
             for field in self.query.fields:
                 value = self.pre_save_val(field, obj)
                 value = self.prepare_value(field, value)
+                target = getattr(field, "target_field", field)
                 if (
                     isinstance(value, str)
-                    and field.get_internal_type() == "UUIDField"
+                    and target.get_internal_type() == "UUIDField"
                 ):
                     # prepare_value yields hex without dashes; store
                     # the canonical dashed form everywhere.
