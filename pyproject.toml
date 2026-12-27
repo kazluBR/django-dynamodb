@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "django-dynamodb"
-version = "0.1.0"
+version = "0.1.0a1"
 description = "A Django database backend for DynamoDB"
 readme = "README.md"
 license = "MIT"
@@ -14,6 +14,7 @@ dependencies = [
     "boto3>=1.34",
 ]
 classifiers = [
+    "Development Status :: 3 - Alpha",
     "Framework :: Django",
     "Framework :: Django :: 5.2",
     "Framework :: Django :: 6.1",

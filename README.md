@@ -4,22 +4,27 @@ An experimental Django database backend for Amazon DynamoDB. The goal is a
 real backend, used through Django models and the ORM with no changes in the
 other application layers, instead of a separate DynamoDB model layer.
 
-## Status: experimental prototype
+## Status: alpha
 
-This is not production ready and not yet an installable package. The backend
-currently lives inside the sample project in `sample/django_dynamodb/`.
+This is an alpha release, published to claim the distribution name
+while the project completes its hardening phase. It is installable
+and usable for evaluation, but it is not production ready yet.
 
-A compiler spike now intercepts ORM queries by reading the Django query
-tree directly, with no SQL generated or parsed. Proven so far, with tests:
-create, get by primary key, filter by indexed and non-indexed fields,
-filter traversing a foreign key, reverse relations through a GSI,
-order_by, slicing, count, and select_related through BatchGetItem.
-Updates, deletes, annotations other than a plain Count, distinct,
-grouped aggregation and `select_for_update()` refuse explicitly with
-`NotSupportedError`, and inserts are conditional writes that never
-overwrite an existing primary key. Schema operations
-and migrations are still placeholders. See `docs/compiler-spike.md` for
-what the spike proved and what it did not.
+What already works, with tests: CRUD through the ORM with no changes
+in the other application layers, relationships including reverse
+relations and many-to-many, unique and check constraints, bulk
+operations, buffered transactions with savepoints and foreign key
+integrity checks, migrations creating and altering tables and GSIs,
+introspection and inspectdb, test database creation by table prefix,
+aggregation and annotation, and common expressions in filters,
+updates and annotations. The basic Django Admin runs on DynamoDB
+without swapping any contrib app.
+
+What is still missing: the hardening phase with the full contrib
+flow, the Django test suite matrix, scan guardrails and telemetry,
+and explicit IAM role assumption. Unsupported operations refuse
+explicitly with `NotSupportedError` instead of returning wrong
+results, and scans log a warning naming the table.
 
 Do not use it for real data yet.
 
