@@ -9,7 +9,6 @@ class HonestFeaturesTests(unittest.TestCase):
 
     def test_unimplemented_capabilities_are_declared_false(self):
         for flag in [
-            "supports_transactions",
             "atomic_transactions",
             "supports_select_union",
             "supports_partial_indexes",
@@ -24,6 +23,10 @@ class HonestFeaturesTests(unittest.TestCase):
     def test_bulk_insert_is_declared(self):
         self.assertTrue(self.features.has_bulk_insert)
         self.assertTrue(self.features.can_return_rows_from_bulk_insert)
+
+    def test_buffered_transactions_are_declared(self):
+        self.assertTrue(self.features.supports_transactions)
+        self.assertTrue(self.features.uses_savepoints)
 
     def test_insert_returning_pk_is_declared(self):
         self.assertTrue(self.features.can_return_columns_from_insert)

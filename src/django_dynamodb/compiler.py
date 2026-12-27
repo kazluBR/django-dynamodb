@@ -376,6 +376,15 @@ def _claim_shadows(connection, model, item):
             continue
         if table is None:
             table = _unique_table(connection)
+        if connection.buffering:
+            connection.buffer_write({"Put": {
+                "TableName": table.name,
+                "Item": connection.serialize_item({"key": key}),
+                "ConditionExpression": "attribute_not_exists(#k)",
+                "ExpressionAttributeNames": {"#k": "key"},
+            }})
+            claimed.append(key)
+            continue
         try:
             table.put_item(
                 Item={"key": key},
@@ -399,7 +408,13 @@ def _release_shadows(connection, keys):
         return
     table = _unique_table(connection)
     for key in keys:
-        table.delete_item(Key={"key": key})
+        if connection.buffering:
+            connection.buffer_write({"Delete": {
+                "TableName": table.name,
+                "Key": connection.serialize_item({"key": key}),
+            }})
+        else:
+            table.delete_item(Key={"key": key})
 
 
 def _check_constraints(model, item):
@@ -428,6 +443,53 @@ def _eval_q(q, model, item):
             results.append(_apply_lookup(lookup, value, rhs))
     result = any(results) if q.connector == "OR" else all(results)
     return not result if q.negated else result
+
+
+def _fk_checks(connection, model, item):
+    """ConditionCheck per non-null FK, unless disabled in OPTIONS."""
+    options = connection.settings_dict.get("OPTIONS") or {}
+    if not options.get("FK_INTEGRITY_CHECK", True):
+        return []
+    prefix = connection.settings_dict.get("PREFIX_NAME") or ""
+    checks = []
+    for field in model._meta.fields:
+        if not getattr(field, "many_to_one", False):
+            continue
+        value = item.get(field.column)
+        if value is None:
+            continue
+        target = field.related_model
+        table_name = target._meta.db_table
+        if prefix:
+            table_name = f"{prefix}_{table_name}"
+        pk_column = target._meta.pk.column
+        checks.append({
+            "ConditionCheck": {
+                "TableName": table_name,
+                "Key": connection.serialize_item({pk_column: value}),
+                "ConditionExpression": "attribute_exists(#pk)",
+                "ExpressionAttributeNames": {"#pk": pk_column},
+            }
+        })
+    return checks
+
+
+def _transact_or_buffer(connection, transact_items, overlay=None):
+    """Buffer inside atomic(); otherwise one TransactWriteItems."""
+    if connection.buffering:
+        for index, item in enumerate(transact_items):
+            connection.buffer_write(
+                item, overlay if index == len(transact_items) - 1 else None
+            )
+        return
+    client = connection.transact_client()
+    try:
+        client.transact_write_items(TransactItems=transact_items)
+    except client.exceptions.TransactionCanceledException as exc:
+        raise IntegrityError(
+            "Write canceled by DynamoDB (condition check "
+            f"failed): {exc}"
+        ) from exc
 
 
 class SQLCompiler(BaseSQLCompiler):
@@ -561,13 +623,37 @@ class SQLCompiler(BaseSQLCompiler):
                 table_name,
             )
         self._record_plan(plan)
-
+        items = self._apply_overlay(items, table_name)
         evaluator = _WhereEvaluator(self)
         items = [item for item in items if evaluator.matches(item)]
         items = self._apply_ordering(items)
         if query.is_sliced:
             items = items[query.low_mark:query.high_mark]
         return items
+
+    def _apply_overlay(self, items, table_name):
+        """Read your own buffered writes inside atomic()."""
+        overlay = self.connection.overlay_for(table_name)
+        if not overlay:
+            return items
+        pk_column = self.query.model._meta.pk.column
+        by_pk = {}
+        for item in items:
+            by_pk[_to_dynamo(item.get(pk_column))] = dict(item)
+        for _, pk_value, new_item, patch in overlay:
+            key = _to_dynamo(pk_value)
+            if new_item is not None:
+                by_pk[key] = dict(new_item)
+            elif patch is not None:
+                if key in by_pk:
+                    for column, value in patch.items():
+                        if value is None:
+                            by_pk[key].pop(column, None)
+                        else:
+                            by_pk[key][column] = value
+            else:
+                by_pk.pop(key, None)
+        return list(by_pk.values())
 
     def _apply_ordering(self, items):
         ordering = list(self.query.order_by)
@@ -854,21 +940,24 @@ class SQLInsertCompiler(BaseInsertCompiler):
             _check_constraints(model, item)
             claimed = _claim_shadows(self.connection, model, item)
             try:
-                table.put_item(
-                    Item=item,
-                    ConditionExpression="attribute_not_exists(#pk)",
-                    ExpressionAttributeNames={"#pk": pk_field.column},
+                _transact_or_buffer(
+                    self.connection,
+                    _fk_checks(self.connection, model, item) + [{
+                        "Put": {
+                            "TableName": table.name,
+                            "Item": self.connection.serialize_item(item),
+                            "ConditionExpression": "attribute_not_exists(#pk)",
+                            "ExpressionAttributeNames": {
+                                "#pk": pk_field.column
+                            },
+                        }
+                    }],
+                    overlay=(table.name, item[pk_field.column],
+                             dict(item), None),
                 )
-            except ClientError as error:
-                _release_shadows(self.connection, claimed)
-                if (
-                    error.response["Error"]["Code"]
-                    == "ConditionalCheckFailedException"
-                ):
-                    raise IntegrityError(
-                        f"Duplicate primary key {item[pk_field.column]!r} "
-                        f"for {model._meta.label}."
-                    ) from error
+            except IntegrityError:
+                if not self.connection.buffering:
+                    _release_shadows(self.connection, claimed)
                 raise
             if returning_fields:
                 rows.append(
@@ -991,6 +1080,16 @@ class SQLUpdateCompiler(SQLCompiler):
             }
             for key in new_keys - old_keys:
                 table_unique = _unique_table(self.connection)
+                if self.connection.buffering:
+                    self.connection.buffer_write({"Put": {
+                        "TableName": table_unique.name,
+                        "Item": self.connection.serialize_item(
+                            {"key": key}
+                        ),
+                        "ConditionExpression": "attribute_not_exists(#k)",
+                        "ExpressionAttributeNames": {"#k": "key"},
+                    }})
+                    continue
                 try:
                     table_unique.put_item(
                         Item={"key": key},
@@ -1006,14 +1105,28 @@ class SQLUpdateCompiler(SQLCompiler):
                         "Duplicate value for a unique constraint "
                         f"on {model._meta.label}."
                     ) from error
-            kwargs = {
-                "Key": {pk_field.column: _to_dynamo(item[pk_field.column])},
+            patch = dict(updates)
+            for column in removes:
+                patch[column] = None
+            update_item = {
+                "TableName": table.name,
+                "Key": self.connection.serialize_item(
+                    {pk_field.column: _to_dynamo(item[pk_field.column])}
+                ),
                 "UpdateExpression": expression,
                 "ExpressionAttributeNames": names,
             }
             if values:
-                kwargs["ExpressionAttributeValues"] = values
-            table.update_item(**kwargs)
+                update_item["ExpressionAttributeValues"] = (
+                    self.connection.serialize_item(values)
+                )
+            _transact_or_buffer(
+                self.connection,
+                _fk_checks(self.connection, model, merged) + [
+                    {"Update": update_item}
+                ],
+                overlay=(table.name, item[pk_field.column], None, patch),
+            )
             _release_shadows(self.connection, list(old_keys - new_keys))
         self._record_plan({
             "path": "update_item",
@@ -1046,8 +1159,15 @@ class SQLDeleteCompiler(SQLCompiler):
         resource = _resource(self.connection)
         table = resource.Table(table_name_for(self.connection, model))
         for item in items:
-            table.delete_item(
-                Key={pk_field.column: _to_dynamo(item[pk_field.column])}
+            _transact_or_buffer(
+                self.connection,
+                [{"Delete": {
+                    "TableName": table.name,
+                    "Key": self.connection.serialize_item(
+                        {pk_field.column: _to_dynamo(item[pk_field.column])}
+                    ),
+                }}],
+                overlay=(table.name, item[pk_field.column], None, None),
             )
             _release_shadows(
                 self.connection,
