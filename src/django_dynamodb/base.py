@@ -7,6 +7,7 @@ from .features import DatabaseFeatures
 from .introspection import DatabaseIntrospection
 from .schema import DatabaseSchemaEditor
 from .cursor import DatabaseCursor
+from .validation import DatabaseValidation
 import boto3
 
 class Database:
@@ -14,6 +15,30 @@ class Database:
  
 class DatabaseWrapper(BaseDatabaseWrapper):
     vendor = "dynamodb"
+
+    # DynamoDB attribute types behind Django field types. Values
+    # are stored natively where DynamoDB has the type (S, N, B,
+    # BOOL) and as ISO 8601 strings for temporal types.
+    data_types = {
+        "AutoField": "N",
+        "BigAutoField": "N",
+        "SmallAutoField": "N",
+        "BinaryField": "B",
+        "BooleanField": "BOOL",
+        "CharField": "S",
+        "DateField": "S",
+        "DateTimeField": "S",
+        "DecimalField": "N",
+        "DurationField": "N",
+        "FloatField": "N",
+        "IntegerField": "N",
+        "BigIntegerField": "N",
+        "SmallIntegerField": "N",
+        "JSONField": "S",
+        "TextField": "S",
+        "TimeField": "S",
+        "UUIDField": "S",
+    }
     display_name = "DynamoDB"
 
     Database = Database
@@ -24,6 +49,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     features_class = DatabaseFeatures
     introspection_class = DatabaseIntrospection
     ops_class = DatabaseOperations
+    validation_class = DatabaseValidation
     
     operators = {
         "exact": "= %s",
