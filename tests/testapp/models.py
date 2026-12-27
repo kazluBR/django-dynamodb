@@ -79,3 +79,17 @@ class Member(models.Model):
                 condition=models.Q(seat__gte=1), name="seat_positive"
             ),
         ]
+
+
+class Catalog(models.Model):
+    code = models.CharField(max_length=50, db_index=True)
+    nickname = models.CharField(max_length=50, null=True, db_index=True)
+    team = models.CharField(max_length=50)
+    seat = models.IntegerField()
+
+    class Meta:
+        app_label = "testapp"
+        db_table = "catalog"
+        indexes = [
+            models.Index(fields=["team", "seat"], name="catalog_team_seat_idx")
+        ]

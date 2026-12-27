@@ -67,7 +67,36 @@ def _to_dynamo(value):
     return value
 
 
+NULL_SENTINEL = "\x00__null__"
+
+
+def _null_sentinel(field):
+    target = getattr(field, "target_field", field)
+    if target.get_internal_type() in (
+        "IntegerField", "BigIntegerField", "SmallIntegerField",
+        "DecimalField", "FloatField", "AutoField", "BigAutoField",
+    ):
+        return Decimal("-999999999999999999999")
+    return NULL_SENTINEL
+
+
+def _indexed_columns(model):
+    columns = set()
+    for field in model._meta.fields:
+        if getattr(field, "many_to_one", False) or getattr(
+            field, "db_index", False
+        ):
+            columns.add(field.column)
+    for index in model._meta.indexes:
+        for name in index.fields:
+            columns.add(model._meta.get_field(name).column)
+    return columns
+
+
 def _from_dynamo(field, value):
+    if field is not None and getattr(field, "null", False):
+        if value == _null_sentinel(field):
+            return None
     if isinstance(value, str) and field is not None:
         target = getattr(field, "target_field", field)
         internal = target.get_internal_type()
@@ -589,10 +618,26 @@ class SQLCompiler(BaseSQLCompiler):
         if items is None:
             for lookup in exact_lookups:
                 field = lookup.lhs.target
-                if getattr(field, "many_to_one", False):
+                index_name = None
+                if getattr(field, "many_to_one", False) or getattr(
+                    field, "db_index", False
+                ):
                     index_name = f"{field.column}-index"
-                    rhs = field.get_prep_value(getattr(lookup.rhs, "pk", lookup.rhs))
-                    items = _query_all(table, index_name, field.column, rhs)
+                else:
+                    for index in self.query.model._meta.indexes:
+                        if index.fields and index.fields[0] == field.name:
+                            index_name = index.name
+                            break
+                if index_name:
+                    rhs = field.get_prep_value(
+                        getattr(lookup.rhs, "pk", lookup.rhs)
+                    )
+                    if rhs is None:
+                        rhs = _null_sentinel(field)
+                    items = _query_all(
+                        table, index_name, field.column, _to_dynamo(rhs)
+                    )
+                    items = self._batch_get_full(table, items)
                     plan.update(path="gsi_query", index=index_name)
                     break
         if items is None:
@@ -610,6 +655,7 @@ class SQLCompiler(BaseSQLCompiler):
                         items.extend(
                             _query_all(table, index_name, field.column, rhs)
                         )
+                    items = self._batch_get_full(table, items)
                     plan.update(
                         path="gsi_query_in",
                         index=index_name,
@@ -632,6 +678,27 @@ class SQLCompiler(BaseSQLCompiler):
         if query.is_sliced:
             items = items[query.low_mark:query.high_mark]
         return items
+
+    def _batch_get_full(self, table, items):
+        """KEYS_ONLY projection: Query keys, BatchGet full items."""
+        if not items:
+            return items
+        pk_column = self.query.model._meta.pk.column
+        keys = []
+        seen = set()
+        for item in items:
+            key = _to_dynamo(item.get(pk_column))
+            if key not in seen:
+                seen.add(key)
+                keys.append({pk_column: key})
+        resource = _resource(self.connection)
+        full = []
+        for start in range(0, len(keys), 100):
+            response = resource.batch_get_item(
+                RequestItems={table.name: {"Keys": keys[start:start+100]}}
+            )
+            full.extend(response["Responses"].get(table.name, []))
+        return full
 
     def _apply_overlay(self, items, table_name):
         """Read your own buffered writes inside atomic()."""
@@ -687,25 +754,69 @@ class SQLCompiler(BaseSQLCompiler):
                 raise NotSupportedError(
                     f"Unsupported ordering entry {entry!r} in spike compiler."
                 )
+            if not self.query.standard_ordering:
+                descending = not descending
+            if "__" in name:
+                # Ordering across an FK, e.g. content_type__app_label
+                # in post_migrate permission creation.
+                fk_name, related_name = name.split("__", 1)
+                fk_field = model._meta.get_field(fk_name)
+                related_model = fk_field.related_model
+                related_field = related_model._meta.get_field(related_name)
+                prefix = self.connection.settings_dict.get(
+                    "PREFIX_NAME"
+                ) or ""
+                table_name = related_model._meta.db_table
+                if prefix:
+                    table_name = f"{prefix}_{table_name}"
+                pk_column = related_model._meta.pk.column
+                wanted = {
+                    _to_dynamo(item.get(fk_field.column))
+                    for item in items
+                    if item.get(fk_field.column) is not None
+                }
+                related_by_pk = {}
+                if wanted:
+                    resource = _resource(self.connection)
+                    keys_list = [{pk_column: value} for value in wanted]
+                    for start in range(0, len(keys_list), 100):
+                        response = resource.batch_get_item(RequestItems={
+                            table_name: {
+                                "Keys": keys_list[start:start + 100]
+                            }
+                        })
+                        for related in response["Responses"].get(
+                            table_name, []
+                        ):
+                            related_by_pk[
+                                _to_dynamo(related.get(pk_column))
+                            ] = related
+                keys.append(("__related__", fk_field, related_field,
+                             related_by_pk, descending))
+                continue
             field = (
                 model._meta.pk
                 if name == "pk"
                 else model._meta.get_field(name)
             )
             column = getattr(field, "column", name)
-            if not self.query.standard_ordering:
-                # last() flips standard_ordering instead of the
-                # ordering entries themselves.
-                descending = not descending
-            keys.append((column, field, descending))
-        for column, field, descending in reversed(keys):
-            items.sort(
-                key=lambda item, c=column, f=field: (
-                    item.get(c) is None,
-                    _from_dynamo(f, item.get(c)),
-                ),
-                reverse=descending,
-            )
+            keys.append((column, field, None, None, descending))
+        for column, field, related_field, related_by_pk, descending in reversed(keys):
+            if column == "__related__":
+                def related_key(item, f=field, rf=related_field,
+                                by_pk=related_by_pk):
+                    related = by_pk.get(_to_dynamo(item.get(f.column)), {})
+                    value = _from_dynamo(rf, related.get(rf.column))
+                    return (value is None, value)
+                items.sort(key=related_key, reverse=descending)
+            else:
+                items.sort(
+                    key=lambda item, c=column, f=field: (
+                        _from_dynamo(f, item.get(c)) is None,
+                        _from_dynamo(f, item.get(c)),
+                    ),
+                    reverse=descending,
+                )
         return items
 
     def has_results(self):
@@ -927,6 +1038,10 @@ class SQLInsertCompiler(BaseInsertCompiler):
                     value = str(uuid.UUID(value))
                 if value is not None:
                     item[field.column] = _to_dynamo(value)
+                elif field.column in _indexed_columns(model):
+                    # Nullable GSI key: sentinel keeps the item
+                    # visible in the index instead of vanishing.
+                    item[field.column] = _null_sentinel(field)
             pk_field = model._meta.pk
             if item.get(pk_field.column) is None:
                 if not getattr(pk_field, "auto_created", False) and not hasattr(
