@@ -32,7 +32,7 @@ from decimal import Decimal
 from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 from django.db import IntegrityError, NotSupportedError
-from django.db.models import Count
+from django.db.models import Count, Value
 from django.db.models.expressions import Col, OrderBy
 from django.db.models.lookups import Lookup
 from django.db.models.sql.compiler import SQLCompiler as BaseSQLCompiler
@@ -414,6 +414,10 @@ class SQLCompiler(BaseSQLCompiler):
                 )
             field = model._meta.get_field(name)
             column = getattr(field, "column", name)
+            if not self.query.standard_ordering:
+                # last() flips standard_ordering instead of the
+                # ordering entries themselves.
+                descending = not descending
             keys.append((column, field, descending))
         for column, field, descending in reversed(keys):
             items.sort(
@@ -425,6 +429,9 @@ class SQLCompiler(BaseSQLCompiler):
             )
         return items
 
+    def has_results(self):
+        return bool(self._fetch_items())
+
     def _count_items(self):
         annotations = self.query.annotation_select
         if len(annotations) != 1:
@@ -432,6 +439,9 @@ class SQLCompiler(BaseSQLCompiler):
                 "Only a single Count aggregate is supported by the spike."
             )
         (aggregate,) = annotations.values()
+        if isinstance(aggregate, Value):
+            # exists() annotates Value(1) and slices to one row.
+            return 1 if self._fetch_items() else 0
         _validate_count(aggregate, self.query.model)
         return len(self._fetch_items())
 

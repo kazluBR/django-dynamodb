@@ -40,7 +40,11 @@ if not settings.configured:
                 "PREFIX_NAME": "spike",
                 "REGION": "us-east-1",
                 "ENDPOINT_URL": ENDPOINT_URL,
-            }
+            },
+            "sqlite": {
+                "ENGINE": "django.db.backends.sqlite3",
+                "NAME": ":memory:",
+            },
         },
         INSTALLED_APPS=["django.contrib.contenttypes"],
     )
