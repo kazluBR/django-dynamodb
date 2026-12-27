@@ -234,6 +234,85 @@ def _validate_count(aggregate, model):
             )
 
 
+def _eval_expression(expression, item, model):
+    """Evaluate a Django expression against one item (Task 4.2)."""
+    name = expression.__class__.__name__
+    if name == "Value":
+        return expression.value
+    if name == "F":
+        field = model._meta.get_field(expression.name)
+        return _from_dynamo(field, item.get(field.column))
+    if isinstance(expression, Col):
+        field = expression.target
+        return _from_dynamo(field, item.get(field.column))
+    if name == "CombinedExpression":
+        left = _eval_expression(expression.lhs, item, model)
+        right = _eval_expression(expression.rhs, item, model)
+        if left is None or right is None:
+            return None
+        connector = expression.connector
+        if connector == "+":
+            return left + right
+        if connector == "-":
+            return left - right
+        if connector == "*":
+            return left * right
+        if connector == "/":
+            return left / right
+        if connector == "%":
+            return left % right
+        raise NotSupportedError(
+            f"Operator {connector!r} is not supported."
+        )
+    if name == "Case":
+        for when in expression.cases:
+            if _eval_q(when.condition, model, item):
+                return _eval_expression(when.result, item, model)
+        if expression.default is not None:
+            return _eval_expression(expression.default, item, model)
+        return None
+    if name == "Coalesce":
+        for source in expression.source_expressions:
+            value = _eval_expression(source, item, model)
+            if value is not None:
+                return value
+        return None
+    if name == "Cast":
+        value = _eval_expression(
+            expression.source_expressions[0], item, model
+        )
+        if value is None:
+            return None
+        internal = expression.output_field.get_internal_type()
+        if internal in ("IntegerField", "BigIntegerField",
+                        "SmallIntegerField"):
+            return int(value)
+        if internal in ("FloatField", "DecimalField"):
+            return float(value)
+        return str(value)
+    if name in ("Lower", "Upper", "Length", "Abs", "Concat"):
+        values = [
+            _eval_expression(source, item, model)
+            for source in expression.source_expressions
+        ]
+        if name == "Concat":
+            return "".join("" if v is None else str(v) for v in values)
+        value = values[0]
+        if value is None:
+            return None
+        if name == "Lower":
+            return str(value).lower()
+        if name == "Upper":
+            return str(value).upper()
+        if name == "Length":
+            return len(value)
+        return abs(value)
+    raise NotSupportedError(
+        f"Expression {name} is not supported by the DynamoDB "
+        "backend."
+    )
+
+
 class _WhereEvaluator:
     """Evaluate a WhereNode tree against DynamoDB items, in memory."""
 
@@ -256,7 +335,9 @@ class _WhereEvaluator:
             if isinstance(child, WhereNode):
                 results.append(self._eval_node(child, item))
             elif isinstance(child, Lookup):
-                if not hasattr(child.lhs, "target"):
+                if child.lhs.__class__.__name__ in (
+                    "Count", "Sum", "Avg", "Min", "Max",
+                ):
                     # Having clause on an annotation; evaluated
                     # after grouping, not per item.
                     results.append(True)
@@ -288,10 +369,20 @@ class _WhereEvaluator:
     def _eval_lookup(self, lookup, item):
         lhs = lookup.lhs
         if not isinstance(lhs, Col):
-            raise NotSupportedError(
-                "Only plain field lookups are supported by the spike "
-                f"compiler, got {type(lhs).__name__}."
+            # Expression on the left, e.g. filter(pages__gt=F("x"))
+            # resolves the other way; annotate-style expressions
+            # arrive here as the lhs itself.
+            value = _eval_expression(lhs, item, self.query.model)
+            rhs = lookup.rhs
+            if hasattr(rhs, "resolve_expression"):
+                rhs = _eval_expression(rhs, item, self.query.model)
+            return _apply_lookup(lookup.lookup_name, value, rhs)
+        if hasattr(lookup.rhs, "resolve_expression"):
+            value = _from_dynamo(lhs.target, item.get(lhs.target.column))
+            rhs = _eval_expression(
+                lookup.rhs, item, self.query.model
             )
+            return _apply_lookup(lookup.lookup_name, value, rhs)
         rhs = self._rhs_value(lookup)
         if isinstance(rhs, (list, tuple)):
             rhs = [getattr(v, "pk", v) for v in rhs]
@@ -856,6 +947,31 @@ class SQLCompiler(BaseSQLCompiler):
             )
         # QuerySet.count() arrives here as a Count annotation on a plain
         # Query (no subquery) when the queryset is not sliced/distinct.
+        if self.query.annotations and not any(
+            expr.__class__.__name__ in ("Count", "Sum", "Avg", "Min", "Max")
+            for expr in self.query.annotation_select.values()
+        ):
+            self.setup_query()
+            items = self._fetch_items()
+            rows = []
+            for item in items:
+                row = []
+                for entry in self.select:
+                    col = entry[0]
+                    if isinstance(col, Col):
+                        row.append(_from_dynamo(
+                            col.target, item.get(col.target.column)
+                        ))
+                    else:
+                        row.append(_eval_expression(
+                            col, item, self.query.model
+                        ))
+                rows.append(tuple(row))
+            if result_type == SINGLE:
+                return rows[0] if rows else None
+            if result_type == NO_RESULTS:
+                return None
+            return [rows]
         if self.query.annotations:
             self.setup_query()
             rows = self._execute_aggregate()
@@ -1328,10 +1444,7 @@ class SQLUpdateCompiler(SQLCompiler):
                 # bulk_update() sends Case(When(pk=..., then=Value)).
                 case_fields[field] = value
             elif hasattr(value, "resolve_expression"):
-                raise NotSupportedError(
-                    "Expression values in update() are not supported "
-                    "by the DynamoDB backend yet."
-                )
+                case_fields[field] = value
             else:
                 plain[field] = value
         items = self._fetch_items()
@@ -1342,6 +1455,21 @@ class SQLUpdateCompiler(SQLCompiler):
             removes = []
             values_by_field = dict(plain)
             for field, case in case_fields.items():
+                if not isinstance(case, Case):
+                    values_by_field[field] = _eval_expression(
+                        case, item, model
+                    )
+                    continue
+                # General Case/When, with the bulk_update pk
+                # shape handled by the same evaluator when the
+                # condition is a plain Q.
+                try:
+                    values_by_field[field] = _eval_expression(
+                        case, item, model
+                    )
+                    continue
+                except Exception:
+                    pass
                 for when in case.cases:
                     matched = any(
                         (
