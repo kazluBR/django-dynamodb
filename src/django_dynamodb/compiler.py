@@ -561,8 +561,10 @@ class SQLCompiler(BaseSQLCompiler):
         if query.select_for_update:
             raise NotSupportedError(
                 "select_for_update() is not supported by the DynamoDB "
-                "backend yet; pessimistic locking has no DynamoDB "
-                "equivalent and must never be silently ignored."
+                "backend; pessimistic locking has no DynamoDB "
+                "equivalent and is refused explicitly, never "
+                "silently ignored. Use optimistic locking with a "
+                "version field instead; see docs/locking.md."
             )
         model = query.model
         base_alias = query.get_initial_alias()

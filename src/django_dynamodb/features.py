@@ -88,5 +88,6 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     allows_group_by_select_index = False
     supports_subqueries_in_group_by = False
     ignores_unnecessary_order_by_in_subqueries = False
+    has_select_for_update = False
     supports_select_for_update_with_limit = False
     supports_paramstyle_pyformat = False
