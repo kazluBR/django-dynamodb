@@ -80,8 +80,8 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     can_introspect_autofield = True
     can_introspect_binary_field = False
     can_introspect_default = False
-    can_introspect_foreign_keys = False
-    supports_inspectdb = False
+    can_introspect_foreign_keys = True
+    supports_inspectdb = True
     supports_sequence_reset = False
     supports_forward_references = False
     allows_group_by_lob = False
