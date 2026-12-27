@@ -298,6 +298,28 @@ class SQLCompiler(BaseSQLCompiler):
         self.connection.last_query_plan = plan
         logger.info("dynamodb query plan: %s", plan)
 
+    def _top_level_in_lookups(self, base_alias):
+        found = []
+
+        def visit(node):
+            if not isinstance(node, WhereNode) or node.negated:
+                return
+            if node.connector != "AND":
+                return
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    visit(child)
+                elif (
+                    isinstance(child, Lookup)
+                    and child.lookup_name == "in"
+                    and isinstance(child.lhs, Col)
+                    and child.lhs.alias == base_alias
+                ):
+                    found.append(child)
+
+        visit(self.query.where)
+        return found
+
     def _top_level_exact_lookups(self, base_alias):
         """Exact lookups on the base table joined by AND at the top level."""
         found = []
@@ -371,8 +393,34 @@ class SQLCompiler(BaseSQLCompiler):
                     plan.update(path="gsi_query", index=index_name)
                     break
         if items is None:
+            for lookup in self._top_level_in_lookups(base_alias):
+                field = lookup.lhs.target
+                if getattr(field, "many_to_one", False):
+                    # prefetch_related arrives as fk__in=[...]:
+                    # one GSI Query per value instead of a Scan.
+                    index_name = f"{field.column}-index"
+                    items = []
+                    for value in lookup.rhs:
+                        rhs = field.get_prep_value(
+                            getattr(value, "pk", value)
+                        )
+                        items.extend(
+                            _query_all(table, index_name, field.column, rhs)
+                        )
+                    plan.update(
+                        path="gsi_query_in",
+                        index=index_name,
+                        values=len(lookup.rhs),
+                    )
+                    break
+        if items is None:
             items = _scan_all(table)
             plan.update(path="scan")
+            logger.warning(
+                "dynamodb scan on %s: no index for this query; "
+                "cost grows with table size",
+                table_name,
+            )
         self._record_plan(plan)
 
         evaluator = _WhereEvaluator(self)
