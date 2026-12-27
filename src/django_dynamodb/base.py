@@ -9,6 +9,8 @@ from .schema import DatabaseSchemaEditor
 from .cursor import DatabaseCursor
 from .validation import DatabaseValidation
 import boto3
+from boto3.dynamodb.types import TypeSerializer
+from django.db import IntegrityError
 
 class Database:
     DataError = Exception
@@ -79,6 +81,10 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         # Observability for the compiler spike: the access path chosen
         # for the most recent query (get_item, gsi_query, scan, ...).
         self.last_query_plan = None
+        # Buffered transaction state (Task 3.1).
+        self._write_buffer = []
+        self._overlay = []
+        self._savepoints = {}
 
     def get_connection_params(self):
         # Credentials are deliberately not accepted here. boto3 resolves
@@ -114,23 +120,108 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def get_new_connection(self, conn_params):
         conn_params = dict(conn_params)
         profile_name = conn_params.pop("profile_name", None)
+        self._conn_params = conn_params
+        self._profile_name = profile_name
         if profile_name:
             session = boto3.Session(profile_name=profile_name)
             return session.resource("dynamodb", **conn_params)
         return boto3.resource("dynamodb", **conn_params)
 
+    def transact_client(self):
+        # The resource's meta client carries DynamoDB transform
+        # handlers that mangle already-serialized transact items;
+        # transact calls need a plain client.
+        if getattr(self, "_profile_name", None):
+            session = boto3.Session(profile_name=self._profile_name)
+            return session.client("dynamodb", **self._conn_params)
+        return boto3.client("dynamodb", **getattr(self, "_conn_params", {}))
+
     def _set_autocommit(self, autocommit):
         pass
 
-    def commit(self):
-        pass
+    # Buffered transactions: writes inside atomic() accumulate
+    # and flush as one TransactWriteItems at commit. Savepoints
+    # are buffer marks. Rollback discards the buffer, so unique
+    # shadows never leak.
+    @property
+    def buffering(self):
+        return self.in_atomic_block
 
-    def rollback(self):
-        # Transactions are not supported yet (supports_transactions is
-        # False); there is nothing to roll back. Buffered transactions
-        # are planned for a later phase, and this must become a real
-        # rollback or an explicit error then, never a silent fake.
-        pass
+    def buffer_write(self, transact_item, overlay=None):
+        self._write_buffer.append(transact_item)
+        if overlay is not None:
+            self._overlay.append(overlay)
+
+    def overlay_for(self, table_name):
+        return [o for o in self._overlay if o[0] == table_name]
+
+    def _start_transaction_under_autocommit(self):
+        self._write_buffer = []
+        self._overlay = []
+        self._savepoints = {}
+
+    def _savepoint(self, sid):
+        self._savepoints[sid] = (len(self._write_buffer),
+                                 len(self._overlay))
+
+    def _savepoint_rollback(self, sid):
+        writes, overlay = self._savepoints[sid]
+        del self._write_buffer[writes:]
+        del self._overlay[overlay:]
+
+    def _savepoint_commit(self, sid):
+        self._savepoints.pop(sid, None)
+
+    def _commit(self):
+        buffer, self._write_buffer = self._write_buffer, []
+        self._overlay = []
+        self._savepoints = {}
+        # DynamoDB rejects multiple operations on one item;
+        # repeated FK ConditionChecks collapse into one.
+        seen = set()
+        deduped = []
+        for entry in buffer:
+            check = entry.get("ConditionCheck")
+            if check is not None:
+                key = (check["TableName"],
+                       str(sorted(check["Key"].items())))
+                if key in seen:
+                    continue
+                seen.add(key)
+            deduped.append(entry)
+        buffer = deduped
+        if not buffer:
+            return
+        if len(buffer) > 100:
+            raise IntegrityError(
+                f"Buffered transaction has {len(buffer)} items; "
+                "DynamoDB TransactWriteItems allows at most 100."
+            )
+        import json
+        size = len(json.dumps(buffer, default=str).encode())
+        if size > 4 * 1024 * 1024:
+            raise IntegrityError(
+                "Buffered transaction exceeds the 4 MB "
+                "TransactWriteItems limit."
+            )
+        client = self.transact_client()
+        try:
+            client.transact_write_items(TransactItems=buffer)
+        except client.exceptions.TransactionCanceledException as exc:
+            raise IntegrityError(
+                "Buffered transaction was canceled by DynamoDB "
+                f"(condition check failed): {exc}"
+            ) from exc
+
+    def _rollback(self):
+        self._write_buffer = []
+        self._overlay = []
+        self._savepoints = {}
+
+    def serialize_item(self, item):
+        serializer = TypeSerializer()
+        return {k: serializer.serialize(v) for k, v in item.items()
+                if v is not None}
 
     def close(self):
         self.connection = None

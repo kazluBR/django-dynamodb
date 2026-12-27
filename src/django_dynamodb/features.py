@@ -13,9 +13,9 @@ class DatabaseFeatures(BaseDatabaseFeatures):
     """
 
     # Transactions: no multi-item atomicity yet (Phase 3).
-    supports_transactions = False
+    supports_transactions = True
     atomic_transactions = False
-    uses_savepoints = False
+    uses_savepoints = True
     can_defer_constraint_checks = False
 
     # Query shapes the compiler refuses today.

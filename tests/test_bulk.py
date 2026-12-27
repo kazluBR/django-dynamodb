@@ -49,7 +49,14 @@ class BulkTests(unittest.TestCase):
         )
         for book in books:
             book.pages += 1000
-        updated = Book.objects.bulk_update(books, ["pages"])
+        # Task 3.1: buffered transactions cap at 100 items and
+        # bulk_update wraps everything in one atomic, so large
+        # bulk work slices by hand.
+        updated = 0
+        for start in range(0, len(books), 40):
+            updated += Book.objects.bulk_update(
+                books[start:start + 40], ["pages"]
+            )
         self.assertEqual(updated, 120)
         self.assertEqual(Book.objects.filter(pages__gte=1000).count(), 120)
 
