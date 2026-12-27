@@ -923,6 +923,8 @@ class SQLCompiler(BaseSQLCompiler):
                 table, f"{fk_column}-index", fk_column, pk_value
             )
             values = [item.get(source.target.column) for item in related]
+        elif source.__class__.__name__ == "Star":
+            values = [1] * len(items)
         elif isinstance(source, Col):
             field = source.target
             values = [

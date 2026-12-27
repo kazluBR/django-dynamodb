@@ -308,11 +308,18 @@ class CompilerSpikeTests(unittest.TestCase):
         self.assertEqual(
             Book.objects.aggregate(c=Count("id"))["c"], 3
         )
-        # Variations with different semantics must refuse, not miscount.
-        with self.assertRaises(NotSupportedError):
-            Book.objects.aggregate(c=Count("author", distinct=True))
-        with self.assertRaises(NotSupportedError):
-            Book.objects.aggregate(c=Count("id", filter=Q(pages__gt=100)))
+        # Distinct and filtered counts are supported since
+        # Task 4.1 and must not miscount.
+        self.assertEqual(
+            Book.objects.aggregate(c=Count("author", distinct=True))["c"],
+            2,
+        )
+        self.assertEqual(
+            Book.objects.aggregate(
+                c=Count("id", filter=Q(pages__gt=100))
+            )["c"],
+            2,
+        )
         with self.assertRaises(NotSupportedError):
             Book.objects.aggregate(c=Count("author"))
 
@@ -389,8 +396,10 @@ class CompilerSpikeTests(unittest.TestCase):
     def test_unsupported_operations_refuse_explicitly(self):
         with self.assertRaises(NotSupportedError):
             list(Book.objects.distinct())
-        with self.assertRaises(NotSupportedError):
-            Book.objects.aggregate(avg=models.Avg("pages"))
+        # Avg is supported since Task 4.1.
+        self.assertIsNotNone(
+            Book.objects.aggregate(avg=models.Avg("pages"))["avg"]
+        )
 
 
 if __name__ == "__main__":
