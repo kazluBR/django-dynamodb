@@ -80,3 +80,28 @@ class TransactionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LockingTests(unittest.TestCase):
+    def setUp(self):
+        resource = spike._resource()
+        spike._delete_tables(resource)
+        spike._delete_extra_tables(resource)
+        spike._create_tables(resource)
+        spike._create_extra_tables(resource)
+
+    def test_select_for_update_variants_refuse(self):
+        from django.db import NotSupportedError
+
+        for kwargs in ({}, {"nowait": True}, {"skip_locked": True}):
+            with self.assertRaises(NotSupportedError):
+                list(Book.objects.select_for_update(**kwargs))
+
+    def test_optimistic_locking_pattern(self):
+        author = Author.objects.create(name="Ada")
+        book = Book.objects.create(title="Notes", pages=1, author=author)
+        # pages plays the version role from docs/locking.md.
+        updated = Book.objects.filter(pk=book.pk, pages=1).update(pages=2)
+        self.assertEqual(updated, 1)
+        stale = Book.objects.filter(pk=book.pk, pages=1).update(pages=3)
+        self.assertEqual(stale, 0)
