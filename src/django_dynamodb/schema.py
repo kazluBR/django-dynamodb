@@ -291,7 +291,24 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         if definitions:
             kwargs["AttributeDefinitions"] = definitions
         client.update_table(**kwargs)
-        resource.Table(table_name).wait_until_exists()
+        self._wait_gsi(table_name, name, present=True)
+
+    def _wait_gsi(self, table_name, index_name, present):
+        """GSI create/delete is async; wait until it settles."""
+        import time
+
+        client = self._resource().meta.client
+        for _ in range(120):
+            table = client.describe_table(TableName=table_name)["Table"]
+            gsis = {
+                g["IndexName"]: g.get("IndexStatus", "ACTIVE")
+                for g in table.get("GlobalSecondaryIndexes", [])
+            }
+            if present and gsis.get(index_name) == "ACTIVE":
+                return
+            if not present and index_name not in gsis:
+                return
+            time.sleep(0.5)
 
     # -- alteration (Task 3.4) -----------------------------------
     def _scan_items(self, table):
@@ -330,7 +347,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             TableName=table_name,
             GlobalSecondaryIndexUpdates=[{"Delete": {"IndexName": name}}],
         )
-        self._resource().Table(table_name).wait_until_exists()
+        self._wait_gsi(table_name, name, present=False)
 
     def add_field(self, model, field):
         if getattr(field, "many_to_many", False):
