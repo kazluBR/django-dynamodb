@@ -26,6 +26,7 @@ not, and the costs this design hides if left unguarded.
 """
 
 import logging
+import uuid
 from decimal import Decimal
 
 from boto3.dynamodb.conditions import Key
@@ -58,10 +59,18 @@ def _resource(connection):
 def _to_dynamo(value):
     if isinstance(value, float):
         return Decimal(str(value))
+    if isinstance(value, uuid.UUID):
+        return str(value)
     return value
 
 
 def _from_dynamo(field, value):
+    if (
+        isinstance(value, str)
+        and field is not None
+        and field.get_internal_type() == "UUIDField"
+    ):
+        return uuid.UUID(value)
     if isinstance(value, Decimal):
         internal = field.get_internal_type() if field is not None else None
         if internal in ("AutoField", "BigAutoField", "SmallAutoField",
@@ -104,6 +113,13 @@ def _query_all(table, index_name, key_name, key_value):
 
 
 def _apply_lookup(lookup_name, value, rhs):
+    if isinstance(rhs, uuid.UUID):
+        rhs = str(rhs)
+    if isinstance(value, uuid.UUID):
+        value = str(value)
+    if isinstance(rhs, (list, tuple)):
+        rhs = [str(item) if isinstance(item, uuid.UUID) else item
+               for item in rhs]
     if lookup_name == "isnull":
         return (value is None) == bool(rhs)
     if value is None:
@@ -610,6 +626,13 @@ class SQLInsertCompiler(BaseInsertCompiler):
             for field in self.query.fields:
                 value = self.pre_save_val(field, obj)
                 value = self.prepare_value(field, value)
+                if (
+                    isinstance(value, str)
+                    and field.get_internal_type() == "UUIDField"
+                ):
+                    # prepare_value yields hex without dashes; store
+                    # the canonical dashed form everywhere.
+                    value = str(uuid.UUID(value))
                 if value is not None:
                     item[field.column] = _to_dynamo(value)
             pk_field = model._meta.pk
@@ -661,16 +684,95 @@ class SQLInsertCompiler(BaseInsertCompiler):
 
 
 class SQLUpdateCompiler(SQLCompiler):
+    """Update compiler: resolve matching items, UpdateItem per item.
+
+    Plain values only; F() and other expressions are refused
+    explicitly until expression support is designed (Phase 3).
+    """
+
     def execute_sql(self, result_type=MULTI, chunked_fetch=False,
                     chunk_size=2000):
-        raise NotSupportedError(
-            "UPDATE is not implemented in the compiler spike (Phase 1)."
-        )
+        model = self.query.model
+        pk_field = model._meta.pk
+        updates = {}
+        removes = []
+        for field, _model, value in self.query.values:
+            if hasattr(value, "resolve_expression"):
+                raise NotSupportedError(
+                    "Expression values in update() are not supported "
+                    "by the DynamoDB backend yet."
+                )
+            prepared = field.get_prep_value(value)
+            if prepared is None:
+                removes.append(field.column)
+            else:
+                updates[field.column] = _to_dynamo(prepared)
+        items = self._fetch_items()
+        resource = _resource(self.connection)
+        table = resource.Table(table_name_for(self.connection, model))
+        names, values, clauses = {}, {}, []
+        for index, (column, value) in enumerate(updates.items()):
+            names[f"#c{index}"] = column
+            values[f":v{index}"] = value
+            clauses.append(f"#c{index} = :v{index}")
+        expression = ""
+        if clauses:
+            expression = "SET " + ", ".join(clauses)
+        if removes:
+            remove_names = []
+            for index, column in enumerate(removes):
+                key = f"#r{index}"
+                names[key] = column
+                remove_names.append(key)
+            expression = (expression + " " if expression else "") + (
+                "REMOVE " + ", ".join(remove_names)
+            )
+        for item in items:
+            kwargs = {
+                "Key": {pk_field.column: _to_dynamo(item[pk_field.column])},
+                "UpdateExpression": expression,
+                "ExpressionAttributeNames": names,
+            }
+            if values:
+                kwargs["ExpressionAttributeValues"] = values
+            table.update_item(**kwargs)
+        self._record_plan({
+            "path": "update_item",
+            "table": table_name_for(self.connection, model),
+            "objects": len(items),
+        })
+        return len(items)
+
+    def execute_returning_sql(self, returning_fields):
+        # save() reads returned rows to know the update matched.
+        items = self._fetch_items()
+        self.execute_sql()
+        return [
+            tuple(
+                _from_dynamo(field, item.get(field.column))
+                for field in returning_fields
+            )
+            for item in items
+        ]
 
 
 class SQLDeleteCompiler(SQLCompiler):
+    """Delete compiler: resolve matching items, DeleteItem per item."""
+
     def execute_sql(self, result_type=MULTI, chunked_fetch=False,
                     chunk_size=2000):
-        raise NotSupportedError(
-            "DELETE is not implemented in the compiler spike (Phase 1)."
-        )
+        model = self.query.model
+        pk_field = model._meta.pk
+        items = self._fetch_items()
+        resource = _resource(self.connection)
+        table = resource.Table(table_name_for(self.connection, model))
+        for item in items:
+            table.delete_item(
+                Key={pk_field.column: _to_dynamo(item[pk_field.column])}
+            )
+        self._record_plan({
+            "path": "delete_item",
+            "table": table_name_for(self.connection, model),
+            "objects": len(items),
+        })
+        return len(items)
