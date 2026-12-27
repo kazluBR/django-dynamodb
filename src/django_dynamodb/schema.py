@@ -217,6 +217,31 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         if is_indexed and not was_indexed:
             self._add_gsi(model, f"{new_field.column}-index",
                           new_field, model._meta.pk)
+        elif was_indexed and not is_indexed:
+            self._delete_gsi(model, f"{old_field.column}-index")
+        if (
+            old_field.get_internal_type()
+            != new_field.get_internal_type()
+            or old_field.null != new_field.null
+        ):
+            from .compiler import _from_dynamo, _null_sentinel, _to_dynamo
+
+            def convert(item):
+                if new_field.column not in item:
+                    return None
+                value = _from_dynamo(old_field, item[new_field.column])
+                if value is None:
+                    if new_field.null:
+                        item[new_field.column] = _null_sentinel(new_field)
+                    else:
+                        del item[new_field.column]
+                    return item
+                item[new_field.column] = _to_dynamo(
+                    new_field.get_prep_value(value)
+                )
+                return item
+
+            self._rewrite(model, convert)
 
     def _add_gsi(self, model, name, hash_field, range_field):
         resource = self._resource()
@@ -267,3 +292,156 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             kwargs["AttributeDefinitions"] = definitions
         client.update_table(**kwargs)
         resource.Table(table_name).wait_until_exists()
+
+    # -- alteration (Task 3.4) -----------------------------------
+    def _scan_items(self, table):
+        items = []
+        kwargs = {}
+        while True:
+            response = table.scan(**kwargs)
+            items.extend(response.get("Items", []))
+            if "LastEvaluatedKey" not in response:
+                return items
+            kwargs["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+
+    def _table(self, model):
+        return self._resource().Table(self._table_name(model))
+
+    def _rewrite(self, model, transform):
+        """Scan and rewrite items where transform returns a dict."""
+        table = self._table(model)
+        pk_column = model._meta.pk.column
+        for item in self._scan_items(table):
+            new_item = transform(dict(item))
+            if new_item is not None and new_item != item:
+                table.put_item(Item=new_item)
+
+    def _delete_gsi(self, model, name):
+        client = self._resource().meta.client
+        table_name = self._table_name(model)
+        existing = client.describe_table(TableName=table_name)["Table"]
+        names = {
+            g["IndexName"]
+            for g in existing.get("GlobalSecondaryIndexes", [])
+        }
+        if name not in names:
+            return
+        client.update_table(
+            TableName=table_name,
+            GlobalSecondaryIndexUpdates=[{"Delete": {"IndexName": name}}],
+        )
+        self._resource().Table(table_name).wait_until_exists()
+
+    def add_field(self, model, field):
+        if getattr(field, "many_to_many", False):
+            through = field.remote_field.through
+            if through._meta.auto_created:
+                self.create_model(through)
+            return
+        if field.has_default():
+            default = field.get_default()
+            from .compiler import _to_dynamo
+
+            def fill(item):
+                if field.column not in item:
+                    if default is not None:
+                        item[field.column] = _to_dynamo(
+                            field.get_prep_value(default)
+                        )
+                    return item
+                return None
+
+            self._rewrite(model, fill)
+        if getattr(field, "db_index", False) or getattr(
+            field, "many_to_one", False
+        ):
+            self._add_gsi(model, f"{field.column}-index",
+                          field, model._meta.pk)
+
+    def remove_field(self, model, field):
+        if getattr(field, "many_to_many", False):
+            through = field.remote_field.through
+            if through._meta.auto_created:
+                self.delete_model(through)
+            return
+        if getattr(field, "db_index", False) or getattr(
+            field, "many_to_one", False
+        ):
+            self._delete_gsi(model, f"{field.column}-index")
+
+        def strip(item):
+            if field.column in item:
+                del item[field.column]
+                return item
+            return None
+
+        self._rewrite(model, strip)
+
+    def rename_field(self, model, old_field, new_field):
+        was_indexed = getattr(old_field, "db_index", False) or getattr(
+            old_field, "many_to_one", False
+        )
+        if was_indexed:
+            self._delete_gsi(model, f"{old_field.column}-index")
+
+        def move(item):
+            if old_field.column in item:
+                item[new_field.column] = item.pop(old_field.column)
+                return item
+            return None
+
+        self._rewrite(model, move)
+        if was_indexed:
+            self._add_gsi(model, f"{new_field.column}-index",
+                          new_field, model._meta.pk)
+
+    def add_index(self, model, index):
+        if getattr(index, "expressions", None):
+            raise NotSupportedError(
+                "Indexes with expressions are not supported by "
+                "the DynamoDB backend."
+            )
+        fields = [model._meta.get_field(name) for name in index.fields]
+        range_field = fields[1] if len(fields) > 1 else model._meta.pk
+        self._add_gsi(model, index.name, fields[0], range_field)
+
+    def remove_index(self, model, index):
+        self._delete_gsi(model, index.name)
+
+    def add_constraint(self, model, constraint):
+        from django.db import IntegrityError
+
+        from .compiler import _check_constraints, _claim_shadows
+
+        if constraint.__class__.__name__ == "UniqueConstraint":
+            # Claim shadows for existing rows; a duplicate in
+            # existing data fails the migration loudly.
+            for item in self._scan_items(self._table(model)):
+                _claim_shadows(self.connection, model, item)
+        elif constraint.__class__.__name__ == "CheckConstraint":
+            for item in self._scan_items(self._table(model)):
+                _check_constraints(model, item)
+        else:
+            raise NotSupportedError(
+                f"Constraint {constraint.__class__.__name__} is not "
+                "supported by the DynamoDB backend."
+            )
+
+    def remove_constraint(self, model, constraint):
+        from .compiler import _release_shadows, _shadow_key
+
+        if constraint.__class__.__name__ != "UniqueConstraint":
+            return
+        fields = [model._meta.get_field(name) for name in constraint.fields]
+        keys = []
+        for item in self._scan_items(self._table(model)):
+            key = _shadow_key(model, constraint.name, fields, item)
+            if key:
+                keys.append(key)
+        _release_shadows(self.connection, keys)
+
+    def execute_sql(self, sql, params=()):
+        raise NotSupportedError(
+            "RunSQL is not supported by the DynamoDB backend; "
+            "use RunPython with the ORM instead."
+        )
