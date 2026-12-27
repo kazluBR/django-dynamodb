@@ -241,7 +241,24 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 )
                 return item
 
+            # Changing the type of a GSI key column is a type
+            # mismatch while the index exists: drop affected
+            # GSIs, rewrite, then recreate them.
+            affected = [
+                (name, hash_field, range_field)
+                for name, hash_field, range_field in index_specs(model)
+                if new_field.column
+                in (hash_field.column, range_field.column)
+            ]
+            for name, _, _ in affected:
+                self._delete_gsi(model, name)
             self._rewrite(model, convert)
+            for name, hash_field, range_field in affected:
+                if hash_field.column == new_field.column:
+                    hash_field = new_field
+                if range_field.column == new_field.column:
+                    range_field = new_field
+                self._add_gsi(model, name, hash_field, range_field)
 
     def _add_gsi(self, model, name, hash_field, range_field):
         resource = self._resource()
@@ -273,23 +290,22 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         }
         if throughput is not None:
             gsi["Create"]["ProvisionedThroughput"] = throughput
+        # DynamoDB Local requires AttributeDefinitions on
+        # every GSI create, even for already-defined columns.
         definitions = []
-        known = {
-            d["AttributeName"]
-            for d in existing.get("AttributeDefinitions", [])
-        }
+        seen = set()
         for field in (hash_field, range_field):
-            if field.column not in known:
+            if field.column not in seen:
+                seen.add(field.column)
                 definitions.append({
                     "AttributeName": field.column,
                     "AttributeType": _attr_type(field),
                 })
         kwargs = {
             "TableName": table_name,
+            "AttributeDefinitions": definitions,
             "GlobalSecondaryIndexUpdates": [gsi],
         }
-        if definitions:
-            kwargs["AttributeDefinitions"] = definitions
         client.update_table(**kwargs)
         self._wait_gsi(table_name, name, present=True)
 
