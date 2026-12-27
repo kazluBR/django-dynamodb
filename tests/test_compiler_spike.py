@@ -372,10 +372,14 @@ class CompilerSpikeTests(unittest.TestCase):
         self.assertEqual(Book.objects.count(), 1)
 
     def test_update_expression_refuses_explicitly(self):
-        with self.assertRaises(NotSupportedError):
-            Book.objects.filter(pk=self.book_a.pk).update(
-                pages=models.F("pages") + 1
-            )
+        # F() in update is supported since Task 4.2.
+        before = Book.objects.get(pk=self.book_a.pk).pages
+        Book.objects.filter(pk=self.book_a.pk).update(
+            pages=models.F("pages") + 1
+        )
+        self.assertEqual(
+            Book.objects.get(pk=self.book_a.pk).pages, before + 1
+        )
 
     def test_uuid_primary_key_round_trip(self):
         tag = Tag.objects.create(label="python")
