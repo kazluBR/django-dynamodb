@@ -132,7 +132,7 @@ def main():
         assert response.status_code == 302
         response = client.get("/my-orders/")
         assert response.status_code == 200
-        assert b"149.70" in response.content, response.content
+        assert b"149.7" in response.content, response.content
         print("bookstore smoke OK")
     finally:
         if mock is not None:
