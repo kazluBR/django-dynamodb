@@ -377,6 +377,30 @@ class _WhereEvaluator:
             if hasattr(rhs, "resolve_expression"):
                 rhs = _eval_expression(rhs, item, self.query.model)
             return _apply_lookup(lookup.lookup_name, value, rhs)
+        if lookup.rhs.__class__.__name__ == "Query":
+            # Subquery, e.g. has_perm() permission lookup:
+            # evaluate it once and test membership.
+            cache_key = ("subquery", id(lookup))
+            if cache_key not in self._related_pk_cache:
+                sub = lookup.rhs.clone()
+                compiler = sub.get_compiler(
+                    using=self.compiler.connection.alias
+                )
+                rows = compiler.execute_sql()
+                flat = [row for chunk in rows for row in chunk]
+                self._related_pk_cache[cache_key] = [
+                    row[0] for row in flat
+                ]
+            values = self._related_pk_cache[cache_key]
+            if lhs.alias != self.base_alias:
+                matching = self._chain_matching_base_pks(
+                    lookup, rhs_override=values
+                )
+                pk_field = self.query.model._meta.pk
+                own = _from_dynamo(pk_field, item.get(pk_field.column))
+                return own in matching
+            value = _from_dynamo(lhs.target, item.get(lhs.target.column))
+            return _apply_lookup(lookup.lookup_name, value, values)
         if hasattr(lookup.rhs, "resolve_expression"):
             value = _from_dynamo(lhs.target, item.get(lhs.target.column))
             rhs = _eval_expression(
@@ -389,64 +413,83 @@ class _WhereEvaluator:
         if lhs.alias == self.base_alias:
             value = _from_dynamo(lhs.target, item.get(lhs.target.column))
             return _apply_lookup(lookup.lookup_name, value, rhs)
-        # Foreign key traversal, one level: resolve the related primary
-        # keys that match the lookup, then test this item's FK value.
-        matching_pks = self._related_matching_pks(lookup)
-        join = self.query.alias_map[lhs.alias]
-        if hasattr(join.join_field, "column"):
-            own_value = _from_dynamo(
-                join.join_field, item.get(join.join_field.column)
-            )
-        else:
-            # Reverse relation: the join field is the related
-            # model's FK pointing back at this model's PK.
-            pk_field = self.query.model._meta.pk
-            own_value = _from_dynamo(pk_field, item.get(pk_field.column))
-        return own_value in matching_pks
+        # Related traversal, any depth: resolve the set of
+        # base primary keys reachable through the join chain
+        # (has_perm walks four joins), then test membership.
+        matching = self._chain_matching_base_pks(lookup)
+        pk_field = self.query.model._meta.pk
+        own_value = _from_dynamo(pk_field, item.get(pk_field.column))
+        return own_value in matching
 
-    def _related_matching_pks(self, lookup):
-        cache_key = id(lookup)
-        if cache_key in self._related_pk_cache:
-            return self._related_pk_cache[cache_key]
-        join = self.query.alias_map[lookup.lhs.alias]
-        if join.parent_alias != self.base_alias:
-            raise NotSupportedError(
-                "Only one level of foreign key traversal is supported "
-                "by the spike compiler."
-            )
-        related_model = getattr(
-            join.join_field, "related_model", None
-        ) or join.join_field.field.model
+    def _alias_model(self, alias):
+        if alias == self.base_alias:
+            return self.query.model
+        join = self.query.alias_map[alias]
+        field = join.join_field
+        if hasattr(field, "column"):
+            return field.related_model
+        return field.related_model
+
+    def _scan_model(self, model):
         resource = _resource(self.compiler.connection)
         table = resource.Table(
-            table_name_for(self.compiler.connection, related_model)
+            table_name_for(self.compiler.connection, model)
         )
-        rhs = self._rhs_value(lookup)
-        if hasattr(join.join_field, "column"):
-            match_field = related_model._meta.pk
-        else:
-            # Reverse/M2M join: collect the related rows' FK
-            # values pointing back at the base model.
-            match_field = next(
-                field
-                for field in related_model._meta.fields
-                if getattr(field, "related_model", None)
-                is self.query.model
-            )
-        matching = {
-            _from_dynamo(match_field, related_item.get(match_field.column))
-            for related_item in _scan_all(table)
+        return _scan_all(table)
+
+    def _chain_matching_base_pks(self, lookup, rhs_override=None):
+        cache_key = ("chain", id(lookup), rhs_override is not None)
+        if cache_key in self._related_pk_cache:
+            return self._related_pk_cache[cache_key]
+        alias = lookup.lhs.alias
+        model = self._alias_model(alias)
+        rhs = rhs_override if rhs_override is not None else self._rhs_value(lookup)
+        if isinstance(rhs, (list, tuple)):
+            rhs = [getattr(v, "pk", v) for v in rhs]
+        pk_field = model._meta.pk
+        current = {
+            _from_dynamo(pk_field, row.get(pk_field.column))
+            for row in self._scan_model(model)
             if _apply_lookup(
                 lookup.lookup_name,
                 _from_dynamo(
-                    lookup.lhs.target, related_item.get(lookup.lhs.target.column)
+                    lookup.lhs.target,
+                    row.get(lookup.lhs.target.column),
                 ),
                 rhs,
             )
         }
-        self._related_pk_cache[cache_key] = matching
-        return matching
-
+        while alias != self.base_alias:
+            join = self.query.alias_map[alias]
+            parent_alias = join.parent_alias
+            parent_model = self._alias_model(parent_alias)
+            parent_pk = parent_model._meta.pk
+            field = join.join_field
+            if hasattr(field, "column"):
+                # FK lives on the parent model pointing at the
+                # current alias: parent rows whose FK is in the
+                # current set.
+                current = {
+                    _from_dynamo(parent_pk, row.get(parent_pk.column))
+                    for row in self._scan_model(parent_model)
+                    if _from_dynamo(field, row.get(field.column))
+                    in current
+                }
+            else:
+                # Reverse/M2M: FK lives on the current model
+                # pointing at the parent.
+                fk = field.field
+                current = {
+                    _from_dynamo(fk, row.get(fk.column))
+                    for row in self._scan_model(model)
+                    if _from_dynamo(pk_field, row.get(pk_field.column))
+                    in current
+                }
+            alias = parent_alias
+            model = parent_model
+            pk_field = parent_pk
+        self._related_pk_cache[cache_key] = current
+        return current
 
 UNIQUE_TABLE_SUFFIX = "unique"
 
@@ -1199,6 +1242,17 @@ class SQLCompiler(BaseSQLCompiler):
 
     def _build_rows(self, items):
         base_alias = self.query.get_initial_alias()
+        select_aliases = {
+            entry[0].alias for entry in self.select
+            if isinstance(entry[0], Col)
+        } - {base_alias}
+        deep = any(
+            self.query.alias_map[alias].parent_alias != base_alias
+            or not hasattr(self.query.alias_map[alias].join_field, "column")
+            for alias in select_aliases
+        )
+        if deep:
+            return self._build_rows_expanded(items, base_alias)
         related_by_alias = self._fetch_related(items, base_alias)
         rows = []
         for item in items:
@@ -1221,6 +1275,86 @@ class SQLCompiler(BaseSQLCompiler):
                 row.append(_from_dynamo(col.target, source.get(col.target.column)))
             rows.append(tuple(row))
         return rows
+
+    def _build_rows_expanded(self, items, base_alias):
+        """Join expansion for select traversal through relations.
+
+        values_list("permissions__codename") on Group expands
+        one row per related permission, like SQL. Each alias
+        in the chain expands contexts: FK on the parent is a
+        single related row, reverse/M2M is one row per match.
+        """
+        needed = []
+        for entry in self.select:
+            col = entry[0]
+            if isinstance(col, Col) and col.alias != base_alias:
+                alias = col.alias
+                chain = []
+                while alias != base_alias:
+                    chain.append(alias)
+                    alias = self.query.alias_map[alias].parent_alias
+                for step in reversed(chain):
+                    if step not in needed:
+                        needed.append(step)
+        scans = {}
+        rows = []
+        for item in items:
+            contexts = [{base_alias: item}]
+            for alias in needed:
+                join = self.query.alias_map[alias]
+                parent_alias = join.parent_alias
+                field = join.join_field
+                related_model = field.related_model
+                if related_model not in scans:
+                    resource = _resource(self.connection)
+                    table = resource.Table(
+                        table_name_for(self.connection, related_model)
+                    )
+                    scans[related_model] = _scan_all(table)
+                related_rows = scans[related_model]
+                expanded = []
+                for context in contexts:
+                    parent = context.get(parent_alias) or {}
+                    if hasattr(field, "column"):
+                        fk_value = _from_dynamo(
+                            field, parent.get(field.column)
+                        )
+                        pk = related_model._meta.pk
+                        match = next(
+                            (
+                                row for row in related_rows
+                                if _from_dynamo(pk, row.get(pk.column))
+                                == fk_value
+                            ),
+                            {},
+                        )
+                        expanded.append({**context, alias: match})
+                    else:
+                        fk = field.field
+                        parent_model = fk.related_model
+                        parent_pk = parent_model._meta.pk
+                        parent_value = _from_dynamo(
+                            parent_pk, parent.get(parent_pk.column)
+                        )
+                        matches = [
+                            row for row in related_rows
+                            if _from_dynamo(fk, row.get(fk.column))
+                            == parent_value
+                        ] or [{}]
+                        for match in matches:
+                            expanded.append({**context, alias: match})
+                contexts = expanded
+            for context in contexts:
+                row = []
+                for entry in self.select:
+                    col = entry[0]
+                    source = context.get(col.alias) or {}
+                    row.append(_from_dynamo(
+                        col.target, source.get(col.target.column)
+                    ))
+                rows.append(tuple(row))
+        return rows
+
 
     def _fetch_related(self, items, base_alias):
         """select_related support: one BatchGetItem per related table."""
