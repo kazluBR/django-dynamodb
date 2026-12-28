@@ -23,9 +23,9 @@ from django.conf import settings
 
 ENDPOINT_URL = os.environ.get("DYNAMODB_ENDPOINT_URL")
 
+SMOKE_PASSWORD = secrets.token_urlsafe(24)
 if not settings.configured:
-    SMOKE_PASSWORD = secrets.token_urlsafe(24)
-settings.configure(
+    settings.configure(
         DEBUG=True,
         SECRET_KEY="smoke-test-only",
         ALLOWED_HOSTS=["testserver"],
