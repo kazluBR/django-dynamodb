@@ -1,11 +1,21 @@
 # Locking
 
-`select_for_update()` is refused explicitly with
-`NotSupportedError`. This is the final behavior, not a
-temporary gap: DynamoDB has no pessimistic row locking,
-and silently ignoring the call would break the contract
-code relies on. The variants `nowait`, `skip_locked`
-and `of` refuse the same way.
+**There is no pessimistic locking.** DynamoDB has no
+row locks, and this backend does not simulate them.
+
+Plain `select_for_update()` is accepted as a documented
+no-op read, because Django's own `update_or_create`
+calls it internally without consulting
+`has_select_for_update`, and refusing it would break
+common API for no benefit. Code that relies on the lock
+for correctness must use the optimistic pattern below
+instead; the no-op provides no protection against
+concurrent writers.
+
+The variants `nowait`, `skip_locked` and `of` refuse
+explicitly with `NotSupportedError`, because their
+semantics cannot degrade to a plain read without
+lying about what happened.
 
 ## Optimistic locking pattern
 

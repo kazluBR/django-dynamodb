@@ -800,14 +800,22 @@ class SQLCompiler(BaseSQLCompiler):
             raise NotSupportedError(
                 "Grouped aggregation requires the aggregate path."
             )
-        if query.select_for_update:
+        if query.select_for_update and (
+            query.select_for_update_nowait
+            or query.select_for_update_skip_locked
+            or query.select_for_update_of
+        ):
             raise NotSupportedError(
-                "select_for_update() is not supported by the DynamoDB "
-                "backend; pessimistic locking has no DynamoDB "
-                "equivalent and is refused explicitly, never "
-                "silently ignored. Use optimistic locking with a "
-                "version field instead; see docs/locking.md."
+                "select_for_update(nowait, skip_locked, of) is "
+                "not supported by the DynamoDB backend; "
+                "pessimistic locking has no DynamoDB equivalent. "
+                "The plain form is a documented no-op read; see "
+                "docs/locking.md."
             )
+        # Plain select_for_update() is a documented no-op:
+        # update_or_create calls it internally without checking
+        # has_select_for_update, and refusing it breaks common
+        # API. There is no pessimistic lock; see docs/locking.md.
         if _static_where(query.where) is False:
             # Impossible condition: empty without touching
             # DynamoDB, like WHERE 1=0 in SQL.

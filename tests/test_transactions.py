@@ -90,12 +90,34 @@ class LockingTests(unittest.TestCase):
         spike._create_tables(resource)
         spike._create_extra_tables(resource)
 
-    def test_select_for_update_variants_refuse(self):
+    def test_select_for_update_plain_is_noop_variants_refuse(self):
         from django.db import NotSupportedError
 
-        for kwargs in ({}, {"nowait": True}, {"skip_locked": True}):
+        author = Author.objects.create(name="Ada")
+        Book.objects.create(title="Notes", pages=1, author=author)
+        # Plain form: documented no-op read.
+        self.assertEqual(
+            len(list(Book.objects.select_for_update())), 1
+        )
+        for kwargs in (
+            {"nowait": True},
+            {"skip_locked": True},
+            {"of": ("self",)},
+        ):
             with self.assertRaises(NotSupportedError):
                 list(Book.objects.select_for_update(**kwargs))
+
+    def test_update_or_create_works(self):
+        author = Author.objects.create(name="Ada")
+        book, created = Book.objects.update_or_create(
+            title="Notes", defaults={"pages": 1, "author": author}
+        )
+        self.assertTrue(created)
+        book, created = Book.objects.update_or_create(
+            title="Notes", defaults={"pages": 2, "author": author}
+        )
+        self.assertFalse(created)
+        self.assertEqual(book.pages, 2)
 
     def test_optimistic_locking_pattern(self):
         author = Author.objects.create(name="Ada")
