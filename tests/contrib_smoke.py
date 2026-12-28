@@ -6,6 +6,7 @@ checks, all without swapping any contrib app.
 """
 
 import os
+import secrets
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -18,6 +19,7 @@ import django
 from django.conf import settings
 
 ENDPOINT_URL = os.environ.get("DYNAMODB_ENDPOINT_URL")
+SMOKE_PASSWORD = secrets.token_urlsafe(24)
 settings.configure(
     DEBUG=True,
     SECRET_KEY="smoke",
@@ -57,7 +59,7 @@ def main():
         from django.core.management import call_command
         call_command("migrate", run_syncdb=True, verbosity=0)
 
-        os.environ["DJANGO_SUPERUSER_PASSWORD"] = "smoke-pass-123"
+        os.environ["DJANGO_SUPERUSER_PASSWORD"] = SMOKE_PASSWORD
         call_command(
             "createsuperuser", username="root",
             email="root@example.com", interactive=False, verbosity=0,
@@ -76,7 +78,7 @@ def main():
         editors.permissions.add(add_book)
 
         ana = User.objects.create_user(
-            username="ana", password="ana-pass-123"
+            username="ana", password=SMOKE_PASSWORD
         )
         ana.groups.add(editors)
         ana = User.objects.get(username="ana")
@@ -87,7 +89,7 @@ def main():
         # Login through the test client writes a session row.
         from django.test import Client
         client = Client()
-        assert client.login(username="ana", password="ana-pass-123")
+        assert client.login(username="ana", password=SMOKE_PASSWORD)
         assert Session.objects.count() >= 1
         response = client.get("/admin/")
         assert response.status_code in (200, 302)

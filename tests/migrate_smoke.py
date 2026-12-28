@@ -1,6 +1,7 @@
 """Task 3.3: migrate from zero, contrib included, idempotent."""
 
 import os
+import secrets
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -13,6 +14,7 @@ import django
 from django.conf import settings
 
 ENDPOINT_URL = os.environ.get("DYNAMODB_ENDPOINT_URL")
+SMOKE_PASSWORD = secrets.token_urlsafe(24)
 settings.configure(
     DEBUG=True,
     SECRET_KEY="smoke",
@@ -48,7 +50,7 @@ def main():
         call_command("migrate", run_syncdb=True, verbosity=0)
         from django.contrib.auth.models import User
         User.objects.create_superuser(
-            username="lucas", email="l@example.com", password="x"
+            username="lucas", email="l@example.com", password=SMOKE_PASSWORD
         )
         assert User.objects.filter(username="lucas").exists()
         print("MIGRATE SMOKE OK")

@@ -8,6 +8,7 @@ No ModelAdmin, auth, sessions or contenttypes changes.
 """
 
 import os
+import secrets
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -23,7 +24,8 @@ from django.conf import settings
 ENDPOINT_URL = os.environ.get("DYNAMODB_ENDPOINT_URL")
 
 if not settings.configured:
-    settings.configure(
+    SMOKE_PASSWORD = secrets.token_urlsafe(24)
+settings.configure(
         DEBUG=True,
         SECRET_KEY="smoke-test-only",
         ALLOWED_HOSTS=["testserver"],
@@ -181,7 +183,7 @@ def main():
                 app_label=model._meta.app_label, model=model._meta.model_name
             )
         user = User.objects.create_superuser(
-            username="lucas", email="lucas@example.com", password="smoke-pass"
+            username="lucas", email="lucas@example.com", password=SMOKE_PASSWORD
         )
         ada = Author.objects.create(name="Ada Lovelace")
         Book.objects.create(title="Notes on the Analytical Engine",
@@ -190,7 +192,7 @@ def main():
         checks = []
 
         response = client.post("/admin/login/", {
-            "username": "lucas", "password": "smoke-pass", "next": "/admin/",
+            "username": "lucas", "password": SMOKE_PASSWORD, "next": "/admin/",
         })
         checks.append(("login", response.status_code == 302))
 
