@@ -250,6 +250,13 @@ def _eval_expression(expression, item, model):
     if name == "F":
         field = model._meta.get_field(expression.name)
         return _from_dynamo(field, item.get(field.column))
+    if name == "ColPairs":
+        return tuple(
+            _from_dynamo(col.target, item.get(col.target.column))
+            for col in expression.cols
+        )
+    if name == "DatabaseDefault":
+        return _eval_expression(expression.expression, item, model)
     if isinstance(expression, Col):
         field = expression.target
         return _from_dynamo(field, item.get(field.column))
@@ -425,6 +432,8 @@ class _WhereEvaluator:
         field = lookup.lhs.target
         if hasattr(rhs, "pk"):
             rhs = rhs.pk
+        if isinstance(rhs, (list, tuple)):
+            rhs = [getattr(v, "pk", v) for v in rhs]
         try:
             return field.get_prep_value(rhs)
         except Exception:
@@ -441,12 +450,16 @@ class _WhereEvaluator:
             if hasattr(rhs, "resolve_expression"):
                 rhs = _eval_expression(rhs, item, self.query.model)
             return _apply_lookup(lookup.lookup_name, value, rhs)
-        if lookup.rhs.__class__.__name__ == "Query":
+        if lookup.rhs.__class__.__name__ in ("Query", "QuerySet"):
             # Subquery, e.g. has_perm() permission lookup:
             # evaluate it once and test membership.
             cache_key = ("subquery", id(lookup))
             if cache_key not in self._related_pk_cache:
-                sub = lookup.rhs.clone()
+                sub = (
+                    lookup.rhs.query.clone()
+                    if lookup.rhs.__class__.__name__ == "QuerySet"
+                    else lookup.rhs.clone()
+                )
                 compiler = sub.get_compiler(
                     using=self.compiler.connection.alias
                 )
@@ -800,8 +813,6 @@ class SQLCompiler(BaseSQLCompiler):
     def _fetch_items(self, for_aggregation=False):
         """Fetch base-table items for this query, applying where/order/slice."""
         query = self.query
-        if query.distinct:
-            raise NotSupportedError("distinct() is not supported by the spike.")
         if query.combinator:
             raise NotSupportedError(
                 f"Query combinator {query.combinator!r} is not supported "
@@ -888,7 +899,24 @@ class SQLCompiler(BaseSQLCompiler):
                     # one GSI Query per value instead of a Scan.
                     index_name = f"{field.column}-index"
                     items = []
-                    for value in lookup.rhs:
+                    rhs_values = lookup.rhs
+                    if rhs_values.__class__.__name__ in (
+                        "Query", "QuerySet",
+                    ):
+                        sub = (
+                            rhs_values.query.clone()
+                            if rhs_values.__class__.__name__ == "QuerySet"
+                            else rhs_values.clone()
+                        )
+                        compiler = sub.get_compiler(
+                            using=self.connection.alias
+                        )
+                        rows = compiler.execute_sql()
+                        rhs_values = [
+                            row[0]
+                            for chunk in rows for row in chunk
+                        ]
+                    for value in rhs_values:
                         rhs = field.get_prep_value(
                             getattr(value, "pk", value)
                         )
@@ -899,7 +927,7 @@ class SQLCompiler(BaseSQLCompiler):
                     plan.update(
                         path="gsi_query_in",
                         index=index_name,
-                        values=len(lookup.rhs),
+                        values=len(rhs_values),
                     )
                     break
         if items is None:
@@ -932,6 +960,17 @@ class SQLCompiler(BaseSQLCompiler):
         if for_aggregation:
             return items
         items = self._apply_ordering(items)
+        if query.distinct:
+            seen = set()
+            unique_items = []
+            for item in items:
+                key = tuple(sorted(
+                    (k, str(v)) for k, v in item.items()
+                ))
+                if key not in seen:
+                    seen.add(key)
+                    unique_items.append(item)
+            items = unique_items
         if query.is_sliced:
             items = items[query.low_mark:query.high_mark]
         return items
@@ -1033,12 +1072,18 @@ class SQLCompiler(BaseSQLCompiler):
         for entry in ordering:
             descending = False
             if isinstance(entry, OrderBy):
-                if not hasattr(entry.expression, "name"):
-                    raise NotSupportedError(
-                        "Only field ordering is supported by the spike."
-                    )
-                name = entry.expression.name
                 descending = entry.descending
+                if not self.query.standard_ordering:
+                    descending = not descending
+                expression = entry.expression
+                items.sort(
+                    key=lambda item, e=expression: (
+                        _eval_expression(e, item, model) is None,
+                        _eval_expression(e, item, model),
+                    ),
+                    reverse=descending,
+                )
+                continue
             elif isinstance(entry, str):
                 name = entry
                 if name.startswith("-"):
@@ -1048,6 +1093,18 @@ class SQLCompiler(BaseSQLCompiler):
                     raise NotSupportedError(
                         "Random ordering is not supported by the spike."
                     )
+            elif hasattr(entry, "resolve_expression"):
+                descending = getattr(entry, "descending", False)
+                if not self.query.standard_ordering:
+                    descending = not descending
+                items.sort(
+                    key=lambda item, e=entry: (
+                        _eval_expression(e, item, model) is None,
+                        _eval_expression(e, item, model),
+                    ),
+                    reverse=descending,
+                )
+                continue
             else:
                 raise NotSupportedError(
                     f"Unsupported ordering entry {entry!r} in DynamoDB backend."
@@ -1200,6 +1257,15 @@ class SQLCompiler(BaseSQLCompiler):
         self.setup_query()
         items = self._fetch_items()
         rows = self._build_rows(items)
+        if self.query.distinct:
+            seen = set()
+            unique_rows = []
+            for row in rows:
+                key = tuple(str(value) for value in row)
+                if key not in seen:
+                    seen.add(key)
+                    unique_rows.append(row)
+            rows = unique_rows
         if result_type == SINGLE:
             return rows[0] if rows else None
         if result_type == NO_RESULTS:
@@ -1663,6 +1729,10 @@ class SQLInsertCompiler(BaseInsertCompiler):
             item = {}
             for field in self.query.fields:
                 value = self.pre_save_val(field, obj)
+                if value.__class__.__name__ in (
+                    "Now", "DatabaseDefault",
+                ) or hasattr(value, "resolve_expression"):
+                    value = _eval_expression(value, {}, model)
                 value = self.prepare_value(field, value)
                 target = getattr(field, "target_field", field)
                 if (

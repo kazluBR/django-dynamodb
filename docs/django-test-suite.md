@@ -1,22 +1,22 @@
 # Django test suite against this backend
 
-Run on 2026-12-28 against Django 6.1 (stable/6.1.x) with
+Run on 2026-12-28, updated after Task 5.6 against Django 6.1 (stable/6.1.x) with
 moto server as the DynamoDB endpoint. No failures are
 hidden behind skips: skipped counts are Django's own
 feature-based skips.
 
 | Module | Tests | Pass | Fail | Error | Skip |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| basic | 83 | 67 | 5 | 9 | 2 |
-| queries | 507 | 263 | 51 | 89 | 103 |
+| basic | 83 | 69 | 6 | 6 | 2 |
+| queries | 507 | 273 | 60 | 70 | 103 |
 | aggregation | 168 | 30 | 18 | 93 | 27 |
 | model_inheritance | 59 | 49 | 10 | 0 | 0 |
-| many_to_one | 51 | 36 | 1 | 14 | 0 |
+| many_to_one | 51 | 37 | 2 | 12 | 0 |
 | many_to_many | 42 | 26 | 6 | 6 | 4 |
 | one_to_one | 47 | 41 | 2 | 4 | 0 |
 | get_or_create | 49 | 38 | 8 | 1 | 2 |
 | or_lookups | 11 | 11 | 0 | 0 | 0 |
-| ordering | 43 | 17 | 3 | 23 | 0 |
+| ordering | 43 | 17 | 4 | 22 | 0 |
 
 ## Main failure categories
 
@@ -50,33 +50,33 @@ python runtests.py basic --settings=test_dynamodb
 Against DynamoDB Local, set `DYNAMODB_ENDPOINT_URL`
 instead of running moto server.
 
-## Failure inventory by cause
+## Failure inventory after Task 5.6
 
-Cheap or medium wins, counted across basic, queries,
-ordering and the relationship modules:
+Task 5.6 implemented distinct, ordering by F and
+expressions, model instance where a PK is expected,
+Now and DatabaseDefault on insert, subquery in __in
+and ColPairs. The inventory had attributed about 69
+cases to those causes; the net pass gain was 13
+(basic +2, queries +10, many_to_one +1). The
+inventory counts cases that touch a cause, not cases
+that cause alone resolves: many tests stack several
+unsupported shapes, so fixing one moves them from
+error to assertion failure instead of passing.
+Ordering stayed at 17 of 43 for the same reason: its
+expression-ordering cases also exercise nulls
+ordering, related-field ordering and annotation
+ordering that remain incomplete.
 
-- Ordering by F() and expressions: 16 in ordering.
-  The expression evaluator already exists; ordering
-  needs to use it.
-- distinct(): 18 across queries and many_to_one.
-  In-memory deduplication over fetched rows.
-- Exists subqueries: 25 in queries. Evaluate the inner
-  query per outer row or once with correlation.
-- Subquery in __in returning a Query object: 8.
-- ColPairs lookups on related fields: 6.
-- Now() and DatabaseDefault as insert values: 6.
-- Model instance passed where a pk is expected in
-  some lookup paths: about 15 across modules.
-- Parent-link fields returning None in model
-  inheritance select paths: about 6.
+What remains, largest first:
 
-Structural or test-only, not planned as fixes:
-
-- RawSQL through extra(): 11. No SQL exists to run.
-- Tests asserting on SQL text (JOIN, INSERT INTO) or
-  exact query counts: about 20. Our query log records
-  DynamoDB plans, not SQL.
-- IntegrityError-not-raised cases that mock database
-  races: 7 in get_or_create.
+- Exists subqueries: 25 in queries, deliberately out
+  of 5.6, candidate for its own task after 0.1.0.
 - Aggregation over expressions and unsupported
   aggregate functions refuse explicitly.
+- Parent-link fields returning None in model
+  inheritance select paths: about 6.
+- RawSQL through extra(): 11, structural.
+- Tests asserting SQL text or exact query counts:
+  about 20, test-only.
+- IntegrityError-not-raised cases mocking database
+  races: 7 in get_or_create.

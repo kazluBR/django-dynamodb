@@ -402,8 +402,8 @@ class CompilerSpikeTests(unittest.TestCase):
             Country.objects.create(code="BR", name="Duplicate")
 
     def test_unsupported_operations_refuse_explicitly(self):
-        with self.assertRaises(NotSupportedError):
-            list(Book.objects.distinct())
+        # distinct() is supported since Task 5.6.
+        self.assertTrue(list(Book.objects.distinct()))
         # Avg is supported since Task 4.1.
         self.assertIsNotNone(
             Book.objects.aggregate(avg=models.Avg("pages"))["avg"]
