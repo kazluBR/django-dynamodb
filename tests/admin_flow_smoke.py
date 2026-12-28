@@ -161,6 +161,20 @@ def main():
         assert response.status_code == 302, response.status_code
         admins = Group.objects.get(name="admins")
         assert admins.permissions.count() == len(permission_ids)
+        # Edit the superuser with an empty M2M side, the
+        # NothingNode case found in manual validation.
+        root = User.objects.get(username="root")
+        response = client.post(f"/admin/auth/user/{root.pk}/change/", {
+            "username": "root", "first_name": "Root", "last_name": "",
+            "email": "r@example.com", "is_active": "on",
+            "is_staff": "on", "is_superuser": "on",
+            "groups": [], "user_permissions": [],
+            "date_joined_0": "2026-12-28", "date_joined_1": "00:00:00",
+            "_save": "Save",
+        })
+        assert response.status_code == 302, response.status_code
+        root.refresh_from_db()
+        assert root.first_name == "Root"
         print("ADMIN FLOW SMOKE OK")
     finally:
         if mock is not None:

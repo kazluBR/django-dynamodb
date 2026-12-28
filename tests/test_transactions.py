@@ -161,3 +161,29 @@ class MergeWritesTests(unittest.TestCase):
             Country.objects.create(code="BR", name="Brasil")
             Country.objects.filter(pk="BR").update(name="Brazil")
         self.assertEqual(Country.objects.get(pk="BR").name, "Brazil")
+
+
+class NothingNodeTests(unittest.TestCase):
+    """Impossible conditions, e.g. pk__in=[] (found 2026-12-28)."""
+
+    def setUp(self):
+        resource = spike._resource()
+        spike._delete_tables(resource)
+        spike._delete_extra_tables(resource)
+        spike._create_tables(resource)
+        spike._create_extra_tables(resource)
+        self.author = Author.objects.create(name="Ada")
+        Book.objects.create(title="Alpha", pages=100, author=self.author)
+        Book.objects.create(title="Beta", pages=200, author=self.author)
+
+    def test_empty_in_returns_nothing_without_scan(self):
+        self.assertEqual(list(Book.objects.filter(pk__in=[])), [])
+        self.assertEqual(connection.last_query_plan["path"], "empty")
+
+    def test_exclude_empty_in_returns_all(self):
+        self.assertEqual(Book.objects.exclude(pk__in=[]).count(), 2)
+
+    def test_or_with_real_condition(self):
+        from django.db.models import Q
+        rows = Book.objects.filter(Q(pk__in=[]) | Q(title="Alpha"))
+        self.assertEqual([b.title for b in rows], ["Alpha"])

@@ -39,7 +39,7 @@ from django.db.models.lookups import Lookup
 from django.db.models.sql.compiler import SQLCompiler as BaseSQLCompiler
 from django.db.models.sql.compiler import SQLInsertCompiler as BaseInsertCompiler
 from django.db.models.sql.constants import CURSOR, MULTI, NO_RESULTS, SINGLE
-from django.db.models.sql.where import WhereNode
+from django.db.models.sql.where import NothingNode, WhereNode
 
 from .base import dedupe_transact_items
 
@@ -196,7 +196,7 @@ def _apply_lookup(lookup_name, value, rhs):
     if lookup_name == "iendswith":
         return str(value).lower().endswith(str(rhs).lower())
     raise NotSupportedError(
-        f"Lookup {lookup_name!r} is not supported by the DynamoDB spike compiler."
+        f"Lookup {lookup_name!r} is not supported by the DynamoDB backend."
     )
 
 
@@ -315,6 +315,30 @@ def _eval_expression(expression, item, model):
     )
 
 
+def _static_where(node):
+    """Tri-state static evaluation: True, False or None."""
+    if isinstance(node, NothingNode):
+        return False
+    if isinstance(node, Lookup):
+        if node.lookup_name == "in" and not node.rhs:
+            return False
+        return None
+    if not isinstance(node, WhereNode):
+        return None
+    values = [_static_where(child) for child in node.children]
+    if node.connector == "OR":
+        result = True if any(v is True for v in values) else (
+            False if values and all(v is False for v in values) else None
+        )
+    else:
+        result = False if any(v is False for v in values) else (
+            True if values and all(v is True for v in values) else None
+        )
+    if result is not None and node.negated:
+        return not result
+    return result
+
+
 class _WhereEvaluator:
     """Evaluate a WhereNode tree against DynamoDB items, in memory."""
 
@@ -330,12 +354,15 @@ class _WhereEvaluator:
     def _eval_node(self, node, item):
         if not isinstance(node, WhereNode):
             raise NotSupportedError(
-                f"Unsupported where node {type(node).__name__} in spike compiler."
+                f"Unsupported where node {type(node).__name__} in DynamoDB backend."
             )
         results = []
         for child in node.children:
             if isinstance(child, WhereNode):
                 results.append(self._eval_node(child, item))
+            elif isinstance(child, NothingNode):
+                # Impossible condition, e.g. pk__in=[].
+                results.append(False)
             elif isinstance(child, Lookup):
                 if child.lhs.__class__.__name__ in (
                     "Count", "Sum", "Avg", "Min", "Max",
@@ -348,7 +375,7 @@ class _WhereEvaluator:
             else:
                 raise NotSupportedError(
                     f"Unsupported where child {type(child).__name__} "
-                    "in spike compiler."
+                    "in DynamoDB backend."
                 )
         if not results:
             result = True
@@ -747,6 +774,14 @@ class SQLCompiler(BaseSQLCompiler):
                 "silently ignored. Use optimistic locking with a "
                 "version field instead; see docs/locking.md."
             )
+        if _static_where(query.where) is False:
+            # Impossible condition: empty without touching
+            # DynamoDB, like WHERE 1=0 in SQL.
+            self._record_plan({
+                "table": table_name_for(self.connection, query.model),
+                "path": "empty",
+            })
+            return []
         model = query.model
         base_alias = query.get_initial_alias()
         resource = _resource(self.connection)
@@ -906,7 +941,7 @@ class SQLCompiler(BaseSQLCompiler):
                     )
             else:
                 raise NotSupportedError(
-                    f"Unsupported ordering entry {entry!r} in spike compiler."
+                    f"Unsupported ordering entry {entry!r} in DynamoDB backend."
                 )
             if not self.query.standard_ordering:
                 descending = not descending
@@ -1187,6 +1222,22 @@ class SQLCompiler(BaseSQLCompiler):
         return result
 
     def _having_matches(self, computed):
+        def has_annotation_lookup(node):
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    if has_annotation_lookup(child):
+                        return True
+                elif isinstance(child, Lookup) and not hasattr(
+                    child.lhs, "target"
+                ):
+                    return True
+            return False
+
+        if not has_annotation_lookup(self.query.where):
+            # Plain filters already applied while fetching;
+            # re-evaluating here would double-apply negation.
+            return True
+
         def eval_node(node):
             results = []
             for child in node.children:
@@ -1269,7 +1320,7 @@ class SQLCompiler(BaseSQLCompiler):
                 if not isinstance(col, Col):
                     raise NotSupportedError(
                         "Only plain field columns are supported by the "
-                        f"spike compiler, got {type(col).__name__}."
+                        f"DynamoDB backend, got {type(col).__name__}."
                     )
                 if col.alias == base_alias:
                     source = item
