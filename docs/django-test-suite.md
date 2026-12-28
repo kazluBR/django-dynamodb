@@ -1,22 +1,22 @@
 # Django test suite against this backend
 
-Run on 2026-12-28 against Django 6.1 (stable/6.1.x) with
+Run on 2026-12-28, updated after Task 5.6 against Django 6.1 (stable/6.1.x) with
 moto server as the DynamoDB endpoint. No failures are
 hidden behind skips: skipped counts are Django's own
 feature-based skips.
 
 | Module | Tests | Pass | Fail | Error | Skip |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| basic | 83 | 67 | 5 | 9 | 2 |
-| queries | 507 | 263 | 51 | 89 | 103 |
+| basic | 83 | 69 | 6 | 6 | 2 |
+| queries | 507 | 273 | 60 | 70 | 103 |
 | aggregation | 168 | 30 | 18 | 93 | 27 |
 | model_inheritance | 59 | 49 | 10 | 0 | 0 |
-| many_to_one | 51 | 36 | 1 | 14 | 0 |
+| many_to_one | 51 | 37 | 2 | 12 | 0 |
 | many_to_many | 42 | 26 | 6 | 6 | 4 |
 | one_to_one | 47 | 41 | 2 | 4 | 0 |
 | get_or_create | 49 | 38 | 8 | 1 | 2 |
 | or_lookups | 11 | 11 | 0 | 0 | 0 |
-| ordering | 43 | 17 | 3 | 23 | 0 |
+| ordering | 43 | 17 | 4 | 22 | 0 |
 
 ## Main failure categories
 
