@@ -39,7 +39,9 @@ from django.db.models.lookups import Lookup
 from django.db.models.sql.compiler import SQLCompiler as BaseSQLCompiler
 from django.db.models.sql.compiler import SQLInsertCompiler as BaseInsertCompiler
 from django.db.models.sql.constants import CURSOR, MULTI, NO_RESULTS, SINGLE
-from django.db.models.sql.where import WhereNode
+from django.db.models.sql.where import NothingNode, WhereNode
+
+from .base import dedupe_transact_items
 
 logger = logging.getLogger("django_dynamodb.compiler")
 
@@ -194,7 +196,7 @@ def _apply_lookup(lookup_name, value, rhs):
     if lookup_name == "iendswith":
         return str(value).lower().endswith(str(rhs).lower())
     raise NotSupportedError(
-        f"Lookup {lookup_name!r} is not supported by the DynamoDB spike compiler."
+        f"Lookup {lookup_name!r} is not supported by the DynamoDB backend."
     )
 
 
@@ -313,6 +315,30 @@ def _eval_expression(expression, item, model):
     )
 
 
+def _static_where(node):
+    """Tri-state static evaluation: True, False or None."""
+    if isinstance(node, NothingNode):
+        return False
+    if isinstance(node, Lookup):
+        if node.lookup_name == "in" and not node.rhs:
+            return False
+        return None
+    if not isinstance(node, WhereNode):
+        return None
+    values = [_static_where(child) for child in node.children]
+    if node.connector == "OR":
+        result = True if any(v is True for v in values) else (
+            False if values and all(v is False for v in values) else None
+        )
+    else:
+        result = False if any(v is False for v in values) else (
+            True if values and all(v is True for v in values) else None
+        )
+    if result is not None and node.negated:
+        return not result
+    return result
+
+
 class _WhereEvaluator:
     """Evaluate a WhereNode tree against DynamoDB items, in memory."""
 
@@ -328,12 +354,15 @@ class _WhereEvaluator:
     def _eval_node(self, node, item):
         if not isinstance(node, WhereNode):
             raise NotSupportedError(
-                f"Unsupported where node {type(node).__name__} in spike compiler."
+                f"Unsupported where node {type(node).__name__} in DynamoDB backend."
             )
         results = []
         for child in node.children:
             if isinstance(child, WhereNode):
                 results.append(self._eval_node(child, item))
+            elif isinstance(child, NothingNode):
+                # Impossible condition, e.g. pk__in=[].
+                results.append(False)
             elif isinstance(child, Lookup):
                 if child.lhs.__class__.__name__ in (
                     "Count", "Sum", "Avg", "Min", "Max",
@@ -346,7 +375,7 @@ class _WhereEvaluator:
             else:
                 raise NotSupportedError(
                     f"Unsupported where child {type(child).__name__} "
-                    "in spike compiler."
+                    "in DynamoDB backend."
                 )
         if not results:
             result = True
@@ -550,7 +579,7 @@ def _claim_shadows(connection, model, item):
                 "Item": connection.serialize_item({"key": key}),
                 "ConditionExpression": "attribute_not_exists(#k)",
                 "ExpressionAttributeNames": {"#k": "key"},
-            }})
+            }}, identity=(table.name, "key", key))
             claimed.append(key)
             continue
         try:
@@ -580,7 +609,7 @@ def _release_shadows(connection, keys):
             connection.buffer_write({"Delete": {
                 "TableName": table.name,
                 "Key": connection.serialize_item({"key": key}),
-            }})
+            }}, identity=(table.name, "key", key))
         else:
             table.delete_item(Key={"key": key})
 
@@ -637,28 +666,33 @@ def _fk_checks(connection, model, item):
         if prefix:
             table_name = f"{prefix}_{table_name}"
         pk_column = target._meta.pk.column
-        checks.append({
+        checks.append(({
             "ConditionCheck": {
                 "TableName": table_name,
                 "Key": connection.serialize_item({pk_column: value}),
                 "ConditionExpression": "attribute_exists(#pk)",
                 "ExpressionAttributeNames": {"#pk": pk_column},
             }
-        })
+        }, (table_name, pk_column,
+            str(connection.serialize_item({pk_column: value})[pk_column]))))
     return checks
 
 
 def _transact_or_buffer(connection, transact_items, overlay=None):
     """Buffer inside atomic(); otherwise one TransactWriteItems."""
     if connection.buffering:
-        for index, item in enumerate(transact_items):
+        for index, (item, identity) in enumerate(transact_items):
             connection.buffer_write(
-                item, overlay if index == len(transact_items) - 1 else None
+                item,
+                overlay if index == len(transact_items) - 1 else None,
+                identity=identity,
             )
         return
     client = connection.transact_client()
     try:
-        client.transact_write_items(TransactItems=transact_items)
+        client.transact_write_items(
+            TransactItems=dedupe_transact_items(transact_items)
+        )
     except client.exceptions.TransactionCanceledException as exc:
         raise IntegrityError(
             "Write canceled by DynamoDB (condition check "
@@ -740,6 +774,14 @@ class SQLCompiler(BaseSQLCompiler):
                 "silently ignored. Use optimistic locking with a "
                 "version field instead; see docs/locking.md."
             )
+        if _static_where(query.where) is False:
+            # Impossible condition: empty without touching
+            # DynamoDB, like WHERE 1=0 in SQL.
+            self._record_plan({
+                "table": table_name_for(self.connection, query.model),
+                "path": "empty",
+            })
+            return []
         model = query.model
         base_alias = query.get_initial_alias()
         resource = _resource(self.connection)
@@ -899,7 +941,7 @@ class SQLCompiler(BaseSQLCompiler):
                     )
             else:
                 raise NotSupportedError(
-                    f"Unsupported ordering entry {entry!r} in spike compiler."
+                    f"Unsupported ordering entry {entry!r} in DynamoDB backend."
                 )
             if not self.query.standard_ordering:
                 descending = not descending
@@ -1180,6 +1222,22 @@ class SQLCompiler(BaseSQLCompiler):
         return result
 
     def _having_matches(self, computed):
+        def has_annotation_lookup(node):
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    if has_annotation_lookup(child):
+                        return True
+                elif isinstance(child, Lookup) and not hasattr(
+                    child.lhs, "target"
+                ):
+                    return True
+            return False
+
+        if not has_annotation_lookup(self.query.where):
+            # Plain filters already applied while fetching;
+            # re-evaluating here would double-apply negation.
+            return True
+
         def eval_node(node):
             results = []
             for child in node.children:
@@ -1262,7 +1320,7 @@ class SQLCompiler(BaseSQLCompiler):
                 if not isinstance(col, Col):
                     raise NotSupportedError(
                         "Only plain field columns are supported by the "
-                        f"spike compiler, got {type(col).__name__}."
+                        f"DynamoDB backend, got {type(col).__name__}."
                     )
                 if col.alias == base_alias:
                     source = item
@@ -1523,7 +1581,7 @@ class SQLInsertCompiler(BaseInsertCompiler):
             try:
                 _transact_or_buffer(
                     self.connection,
-                    _fk_checks(self.connection, model, item) + [{
+                    _fk_checks(self.connection, model, item) + [({
                         "Put": {
                             "TableName": table.name,
                             "Item": self.connection.serialize_item(item),
@@ -1532,7 +1590,11 @@ class SQLInsertCompiler(BaseInsertCompiler):
                                 "#pk": pk_field.column
                             },
                         }
-                    }],
+                    }, (table.name, pk_field.column, str(
+                        self.connection.serialize_item(
+                            {pk_field.column: item[pk_field.column]}
+                        )[pk_field.column]
+                    )))],
                     overlay=(table.name, item[pk_field.column],
                              dict(item), None),
                 )
@@ -1681,7 +1743,7 @@ class SQLUpdateCompiler(SQLCompiler):
                         ),
                         "ConditionExpression": "attribute_not_exists(#k)",
                         "ExpressionAttributeNames": {"#k": "key"},
-                    }})
+                    }}, identity=(table_unique.name, "key", key))
                     continue
                 try:
                     table_unique.put_item(
@@ -1716,7 +1778,10 @@ class SQLUpdateCompiler(SQLCompiler):
             _transact_or_buffer(
                 self.connection,
                 _fk_checks(self.connection, model, merged) + [
-                    {"Update": update_item}
+                    ({"Update": update_item},
+                     (table.name, pk_field.column, str(
+                         update_item["Key"][pk_field.column]
+                     )))
                 ],
                 overlay=(table.name, item[pk_field.column], None, patch),
             )
@@ -1754,12 +1819,16 @@ class SQLDeleteCompiler(SQLCompiler):
         for item in items:
             _transact_or_buffer(
                 self.connection,
-                [{"Delete": {
+                [({"Delete": {
                     "TableName": table.name,
                     "Key": self.connection.serialize_item(
                         {pk_field.column: _to_dynamo(item[pk_field.column])}
                     ),
-                }}],
+                }}, (table.name, pk_field.column, str(
+                    self.connection.serialize_item(
+                        {pk_field.column: _to_dynamo(item[pk_field.column])}
+                    )[pk_field.column]
+                )))],
                 overlay=(table.name, item[pk_field.column], None, None),
             )
             _release_shadows(
