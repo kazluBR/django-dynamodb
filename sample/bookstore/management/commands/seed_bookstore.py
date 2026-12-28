@@ -1,3 +1,4 @@
+import uuid
 from decimal import Decimal
 
 from django.core.management.base import BaseCommand
@@ -15,8 +16,15 @@ class Command(BaseCommand):
         tech, _ = Category.objects.get_or_create(
             slug="technology", defaults={"name": "Technology"}
         )
-        ada, _ = Author.objects.get_or_create(name="Ada Lovelace")
-        alan, _ = Author.objects.get_or_create(name="Alan Turing")
+        # Deterministic UUIDs: lookup by PK, no scan on name.
+        ada, _ = Author.objects.get_or_create(
+            id=uuid.uuid5(uuid.NAMESPACE_DNS, "ada.bookstore.sample"),
+            defaults={"name": "Ada Lovelace"},
+        )
+        alan, _ = Author.objects.get_or_create(
+            id=uuid.uuid5(uuid.NAMESPACE_DNS, "alan.bookstore.sample"),
+            defaults={"name": "Alan Turing"},
+        )
         books = [
             ("Notes on the Analytical Engine", "9780000000001", ada,
              [tech], Decimal("49.90"), 10, 1843),
