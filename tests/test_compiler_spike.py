@@ -325,8 +325,11 @@ class CompilerSpikeTests(unittest.TestCase):
         )
 
     def test_select_for_update_refuses_explicitly(self):
+        # Plain form is a documented no-op since the 5.3
+        # review; variants still refuse.
+        self.assertTrue(list(Book.objects.select_for_update()))
         with self.assertRaises(NotSupportedError):
-            list(Book.objects.select_for_update())
+            list(Book.objects.select_for_update(nowait=True))
 
     def test_insert_does_not_overwrite_existing_pk(self):
         with self.assertRaises(IntegrityError):
