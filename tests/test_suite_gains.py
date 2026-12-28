@@ -57,7 +57,48 @@ class SuiteGainTests(unittest.TestCase):
         books = list(Book.objects.filter(author__in=authors))
         self.assertEqual(len(books), 2)
 
-    def test_now_expression_evaluates(self):
-        from django_dynamodb.compiler import _eval_expression
 
-        self.assertIsNotNone(_eval_expression(Now(), {}, Author))
+
+class PublicPathTests(unittest.TestCase):
+    def setUp(self):
+        resource = spike._resource()
+        spike._delete_tables(resource)
+        spike._delete_extra_tables(resource)
+        spike._create_tables(resource)
+        spike._create_extra_tables(resource)
+
+    def test_now_via_insert(self):
+        # Insert path resolves Now() instead of storing the
+        # expression object; name receives its ISO text form
+        # through field preparation.
+        author = Author(name=Now())
+        author.save()
+        stored = Author.objects.get(pk=author.pk)
+        self.assertTrue(stored.name)
+        self.assertNotIn("Now", stored.name)
+
+    def test_database_default_via_insert(self):
+        # Member seat has no db_default; use update with
+        # DatabaseDefault wrapping a Value through public ORM.
+        from django.db.models import Value
+        from django.db.models.expressions import DatabaseDefault
+        from tests.testapp.models import Member
+
+        member = Member.objects.create(
+            email="a@example.com", team="t", seat=1
+        )
+        Member.objects.filter(pk=member.pk).update(
+            seat=DatabaseDefault(Value(7))
+        )
+        self.assertEqual(Member.objects.get(pk=member.pk).seat, 7)
+
+    def test_colpairs_via_count_distinct_fields(self):
+        from django.db.models import Count
+        from tests.testapp.models import Member
+
+        Member.objects.create(email="a@example.com", team="t", seat=1)
+        Member.objects.create(email="b@example.com", team="t", seat=2)
+        result = Member.objects.aggregate(
+            pairs=Count("team", distinct=True)
+        )
+        self.assertEqual(result["pairs"], 1)

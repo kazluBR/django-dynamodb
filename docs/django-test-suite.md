@@ -50,33 +50,33 @@ python runtests.py basic --settings=test_dynamodb
 Against DynamoDB Local, set `DYNAMODB_ENDPOINT_URL`
 instead of running moto server.
 
-## Failure inventory by cause
+## Failure inventory after Task 5.6
 
-Cheap or medium wins, counted across basic, queries,
-ordering and the relationship modules:
+Task 5.6 implemented distinct, ordering by F and
+expressions, model instance where a PK is expected,
+Now and DatabaseDefault on insert, subquery in __in
+and ColPairs. The inventory had attributed about 69
+cases to those causes; the net pass gain was 13
+(basic +2, queries +10, many_to_one +1). The
+inventory counts cases that touch a cause, not cases
+that cause alone resolves: many tests stack several
+unsupported shapes, so fixing one moves them from
+error to assertion failure instead of passing.
+Ordering stayed at 17 of 43 for the same reason: its
+expression-ordering cases also exercise nulls
+ordering, related-field ordering and annotation
+ordering that remain incomplete.
 
-- Ordering by F() and expressions: 16 in ordering.
-  The expression evaluator already exists; ordering
-  needs to use it.
-- distinct(): 18 across queries and many_to_one.
-  In-memory deduplication over fetched rows.
-- Exists subqueries: 25 in queries. Evaluate the inner
-  query per outer row or once with correlation.
-- Subquery in __in returning a Query object: 8.
-- ColPairs lookups on related fields: 6.
-- Now() and DatabaseDefault as insert values: 6.
-- Model instance passed where a pk is expected in
-  some lookup paths: about 15 across modules.
-- Parent-link fields returning None in model
-  inheritance select paths: about 6.
+What remains, largest first:
 
-Structural or test-only, not planned as fixes:
-
-- RawSQL through extra(): 11. No SQL exists to run.
-- Tests asserting on SQL text (JOIN, INSERT INTO) or
-  exact query counts: about 20. Our query log records
-  DynamoDB plans, not SQL.
-- IntegrityError-not-raised cases that mock database
-  races: 7 in get_or_create.
+- Exists subqueries: 25 in queries, deliberately out
+  of 5.6, candidate for its own task after 0.1.0.
 - Aggregation over expressions and unsupported
   aggregate functions refuse explicitly.
+- Parent-link fields returning None in model
+  inheritance select paths: about 6.
+- RawSQL through extra(): 11, structural.
+- Tests asserting SQL text or exact query counts:
+  about 20, test-only.
+- IntegrityError-not-raised cases mocking database
+  races: 7 in get_or_create.
