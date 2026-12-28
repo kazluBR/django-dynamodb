@@ -1,0 +1,17 @@
+{% extends "bookstore/base.html" %}
+{% block content %}
+<h1>My orders</h1>
+<ul>
+  {% for order in orders %}
+    <li>{{ order.created_at }} - {{ order.status }} - R$ {{ order.total }}
+      <ul>
+        {% for item in order.items.all %}
+          <li>{{ item.quantity }} x {{ item.book.title }}</li>
+        {% endfor %}
+      </ul>
+    </li>
+  {% empty %}
+    <li>No orders yet.</li>
+  {% endfor %}
+</ul>
+{% endblock %}

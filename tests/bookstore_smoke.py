@@ -56,6 +56,7 @@ settings.configure(
     }],
     USE_TZ=True,
     STATIC_URL="static/",
+    ALLOWED_HOSTS=["testserver"],
 )
 django.setup()
 
@@ -108,6 +109,30 @@ def main():
         assert client.login(username="admin", password=PASSWORD)
         response = client.get("/admin/bookstore/book/")
         assert response.status_code == 200, response.status_code
+        # UI flow: catalog, search, category filter, login,
+        # order creation, my orders.
+        response = client.get("/")
+        assert response.status_code == 200
+        assert b"Analytical Engine" in response.content
+        response = client.get("/", {"q": "Turing"})
+        assert b"Computing Machinery" in response.content
+        assert b"Analytical Engine" not in response.content
+        response = client.get("/", {"category": "fiction"})
+        assert b"Computing Machinery" in response.content
+        response = client.get(f"/books/{book.pk}/")
+        assert response.status_code == 200
+
+        client.logout()
+        response = client.get(f"/books/{book.pk}/order/")
+        assert response.status_code == 302  # login required
+        assert client.login(username="reader", password=PASSWORD)
+        response = client.post(
+            f"/books/{book.pk}/order/", {"quantity": "3"}
+        )
+        assert response.status_code == 302
+        response = client.get("/my-orders/")
+        assert response.status_code == 200
+        assert b"149.70" in response.content, response.content
         print("bookstore smoke OK")
     finally:
         if mock is not None:

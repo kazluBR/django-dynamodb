@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Bookstore</title></head>
+<body>
+<header>
+  <a href="{% url 'catalog' %}">Bookstore</a>
+  {% if user.is_authenticated %}
+    <span>{{ user.username }}</span>
+    <a href="{% url 'my_orders' %}">My orders</a>
+    <form method="post" action="{% url 'logout' %}" style="display:inline">
+      {% csrf_token %}<button type="submit">Log out</button>
+    </form>
+  {% else %}
+    <a href="{% url 'login' %}">Log in</a>
+  {% endif %}
+</header>
+<main>{% block content %}{% endblock %}</main>
+</body>
+</html>
