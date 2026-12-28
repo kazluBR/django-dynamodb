@@ -15,6 +15,87 @@ from django.db import IntegrityError
 class Database:
     DataError = Exception
  
+def dedupe_transact_items(buffer):
+    """Collapse operations DynamoDB would reject as duplicates.
+
+    Multiple operations on one item are a ValidationException.
+    Repeated ConditionChecks collapse into one; a ConditionCheck
+    on an item the same transaction also writes is dropped,
+    because the write itself is the proof; repeated writes to
+    one item keep only the last, the final committed state.
+    """
+    def op_of(entry):
+        for kind in ("Put", "Update", "Delete", "ConditionCheck"):
+            if entry.get(kind) is not None:
+                return kind, entry[kind]
+        return None, None
+
+    def same_item(write, check):
+        wkind, wop = op_of(write)
+        ckind, cop = op_of(check)
+        if wop["TableName"] != cop["TableName"]:
+            return False
+        key = cop["Key"]
+        if wkind == "Put":
+            return all(wop["Item"].get(col) == value
+                       for col, value in key.items())
+        return wop.get("Key") == key
+
+    writes = [e for e in buffer if not e.get("ConditionCheck")]
+    seen_checks = []
+    result = []
+    for entry in buffer:
+        if entry.get("ConditionCheck"):
+            if any(same_item(w, entry) for w in writes):
+                continue
+            if any(same_item(c, entry) for c in seen_checks):
+                continue
+            seen_checks.append(entry)
+            result.append(entry)
+        else:
+            result.append(entry)
+    # Repeated writes to one item: keep the last. Two writes
+    # target the same item when their keys match, or when a
+    # Put item contains the other write's key.
+    def _put_pk(op):
+        item = op["Item"]
+        for candidate in ("id", "key"):
+            if candidate in item:
+                return (candidate, str(item[candidate]))
+        first = next(iter(item))
+        return (first, str(item[first]))
+
+
+    def write_same(a, b):
+        akind, aop = op_of(a)
+        bkind, bop = op_of(b)
+        if aop["TableName"] != bop["TableName"]:
+            return False
+        if akind == "Put" and bkind == "Put":
+            return _put_pk(aop) == _put_pk(bop)
+        if akind == "Put":
+            return all(aop["Item"].get(c) == v
+                       for c, v in bop["Key"].items())
+        if bkind == "Put":
+            return all(bop["Item"].get(c) == v
+                       for c, v in aop["Key"].items())
+        return aop.get("Key") == bop.get("Key")
+
+    deduped = []
+    for index, entry in enumerate(result):
+        if entry.get("ConditionCheck"):
+            deduped.append(entry)
+            continue
+        if any(
+            write_same(entry, later)
+            for later in result[index + 1:]
+            if not later.get("ConditionCheck")
+        ):
+            continue
+        deduped.append(entry)
+    return deduped
+
+
 class DatabaseWrapper(BaseDatabaseWrapper):
     vendor = "dynamodb"
 
@@ -176,20 +257,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         buffer, self._write_buffer = self._write_buffer, []
         self._overlay = []
         self._savepoints = {}
-        # DynamoDB rejects multiple operations on one item;
-        # repeated FK ConditionChecks collapse into one.
-        seen = set()
-        deduped = []
-        for entry in buffer:
-            check = entry.get("ConditionCheck")
-            if check is not None:
-                key = (check["TableName"],
-                       str(sorted(check["Key"].items())))
-                if key in seen:
-                    continue
-                seen.add(key)
-            deduped.append(entry)
-        buffer = deduped
+        buffer = dedupe_transact_items(buffer)
         if not buffer:
             return
         if len(buffer) > 100:

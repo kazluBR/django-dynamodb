@@ -41,6 +41,8 @@ from django.db.models.sql.compiler import SQLInsertCompiler as BaseInsertCompile
 from django.db.models.sql.constants import CURSOR, MULTI, NO_RESULTS, SINGLE
 from django.db.models.sql.where import WhereNode
 
+from .base import dedupe_transact_items
+
 logger = logging.getLogger("django_dynamodb.compiler")
 
 COUNTER_TABLE_SUFFIX = "counters"
@@ -658,7 +660,9 @@ def _transact_or_buffer(connection, transact_items, overlay=None):
         return
     client = connection.transact_client()
     try:
-        client.transact_write_items(TransactItems=transact_items)
+        client.transact_write_items(
+            TransactItems=dedupe_transact_items(transact_items)
+        )
     except client.exceptions.TransactionCanceledException as exc:
         raise IntegrityError(
             "Write canceled by DynamoDB (condition check "

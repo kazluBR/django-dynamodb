@@ -147,6 +147,20 @@ def main():
         response = client.post(f"{base}{added.pk}/delete/", {"post": "yes"})
         assert response.status_code == 302
         assert not Book.objects.filter(title="Added Book").exists()
+        # Group with every permission through the Admin form:
+        # many M2M rows in one atomic block (found 2026-12-28).
+        from django.contrib.auth.models import Group, Permission
+        permission_ids = list(
+            Permission.objects.values_list("pk", flat=True)[:20]
+        )
+        response = client.post("/admin/auth/group/add/", {
+            "name": "admins",
+            "permissions": [str(pk) for pk in permission_ids],
+            "_save": "Save",
+        })
+        assert response.status_code == 302, response.status_code
+        admins = Group.objects.get(name="admins")
+        assert admins.permissions.count() == len(permission_ids)
         print("ADMIN FLOW SMOKE OK")
     finally:
         if mock is not None:
