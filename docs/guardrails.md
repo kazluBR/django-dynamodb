@@ -1,0 +1,45 @@
+# Guardrails and telemetry
+
+## Logging
+
+Everything logs through `django.db.backends.dynamodb`,
+following Django's own pattern. Query plans log at
+DEBUG. A Scan logs at WARNING with table, model and
+evaluated item count, deduplicated per table and query
+shape per process, so a hot path warns once instead of
+flooding.
+
+Silence or harden with standard LOGGING:
+
+```python
+LOGGING = {
+    "loggers": {
+        "django.db.backends.dynamodb": {"level": "ERROR"},
+    }
+}
+```
+
+## Strict scan mode
+
+`OPTIONS["strict_scan"] = True` refuses any query that
+would Scan, raising NotSupportedError. Exact lookups
+on unique fields or unique pairs resolve through the
+unique shadow item to the primary key and then
+GetItem, with no Scan and no extra GSI, so contrib
+lookups by username or app_label stay index-free and
+fast.
+
+## Consistent reads
+
+`OPTIONS["consistent_read"] = True` applies
+ConsistentRead to base-table reads: GetItem,
+BatchGetItem, Scan and the unique shadow lookup.
+Strongly consistent reads cost twice the read capacity
+units of eventual reads. GSI reads are always
+eventually consistent; DynamoDB offers no option
+there, so reverse relations and FK traversals can lag
+a just-written item regardless of this setting.
+
+There is no per-model granularity: the option is
+connection-wide, decided before the 0.1.0 OPTIONS
+surface freezes.
