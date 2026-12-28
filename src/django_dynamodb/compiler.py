@@ -43,7 +43,8 @@ from django.db.models.sql.where import NothingNode, WhereNode
 
 from .base import dedupe_transact_items
 
-logger = logging.getLogger("django_dynamodb.compiler")
+logger = logging.getLogger("django.db.backends.dynamodb")
+_warned_scans = set()
 
 COUNTER_TABLE_SUFFIX = "counters"
 
@@ -124,9 +125,14 @@ def _from_dynamo(field, value):
     return value
 
 
-def _scan_all(table):
+def _consistent(connection):
+    options = connection.settings_dict.get("OPTIONS") or {}
+    return bool(options.get("consistent_read"))
+
+
+def _scan_all(table, consistent=False):
     items = []
-    kwargs = {}
+    kwargs = {"ConsistentRead": True} if consistent else {}
     while True:
         response = table.scan(**kwargs)
         items.extend(response.get("Items", []))
@@ -606,7 +612,9 @@ def _claim_shadows(connection, model, item):
         if connection.buffering:
             connection.buffer_write({"Put": {
                 "TableName": table.name,
-                "Item": connection.serialize_item({"key": key}),
+                "Item": connection.serialize_item(
+                    {"key": key, "pk": str(item.get(model._meta.pk.column))}
+                ),
                 "ConditionExpression": "attribute_not_exists(#k)",
                 "ExpressionAttributeNames": {"#k": "key"},
             }}, identity=(table.name, "key", key))
@@ -614,7 +622,10 @@ def _claim_shadows(connection, model, item):
             continue
         try:
             table.put_item(
-                Item={"key": key},
+                Item={
+                    "key": key,
+                    "pk": str(item.get(model._meta.pk.column)),
+                },
                 ConditionExpression="attribute_not_exists(#k)",
                 ExpressionAttributeNames={"#k": "key"},
             )
@@ -735,7 +746,7 @@ class SQLCompiler(BaseSQLCompiler):
 
     def _record_plan(self, plan):
         self.connection.last_query_plan = plan
-        logger.info("dynamodb query plan: %s", plan)
+        logger.debug("dynamodb query plan: %s", plan)
         if self.connection.queries_logged:
             self.connection.queries_log.append(
                 {"sql": f"dynamodb {plan}", "time": "0.000"}
@@ -839,7 +850,7 @@ class SQLCompiler(BaseSQLCompiler):
                 rhs = lookup.lhs.target.get_prep_value(
                     getattr(lookup.rhs, "pk", lookup.rhs)
                 )
-                response = table.get_item(Key={pk_field.column: _to_dynamo(rhs)})
+                response = table.get_item(Key={pk_field.column: _to_dynamo(rhs)}, ConsistentRead=_consistent(self.connection))
                 item = response.get("Item")
                 items = [item] if item else []
                 plan.update(path="get_item", key=pk_field.column)
@@ -892,13 +903,28 @@ class SQLCompiler(BaseSQLCompiler):
                     )
                     break
         if items is None:
-            items = _scan_all(table)
-            plan.update(path="scan")
-            logger.warning(
-                "dynamodb scan on %s: no index for this query; "
-                "cost grows with table size",
-                table_name,
+            items = self._unique_shadow_lookup(
+                model, table, exact_lookups, plan
             )
+        if items is None:
+            options = self.connection.settings_dict.get("OPTIONS") or {}
+            if options.get("strict_scan"):
+                raise NotSupportedError(
+                    f"Scan on {table_name} refused by strict_scan; "
+                    "add an index or a unique field lookup."
+                )
+            items = _scan_all(table, _consistent(self.connection))
+            plan.update(path="scan", evaluated=len(items))
+            shape = (table_name, tuple(sorted(
+                lookup.lhs.target.column for lookup in exact_lookups
+            )))
+            if shape not in _warned_scans:
+                _warned_scans.add(shape)
+                logger.warning(
+                    "dynamodb scan on %s (%s): evaluated %s items; "
+                    "cost grows with table size",
+                    table_name, model._meta.label, len(items),
+                )
         self._record_plan(plan)
         items = self._apply_overlay(items, table_name)
         evaluator = _WhereEvaluator(self)
@@ -909,6 +935,47 @@ class SQLCompiler(BaseSQLCompiler):
         if query.is_sliced:
             items = items[query.low_mark:query.high_mark]
         return items
+
+    def _unique_shadow_lookup(self, model, table, exact_lookups, plan):
+        """Exact unique lookup via shadow item, no Scan, no GSI."""
+        by_column = {
+            lookup.lhs.target.column: lookup for lookup in exact_lookups
+        }
+        for spec_name, fields in _unique_specs(model):
+            if not all(field.column in by_column for field in fields):
+                continue
+            item = {}
+            for field in fields:
+                lookup = by_column[field.column]
+                item[field.column] = field.get_prep_value(
+                    getattr(lookup.rhs, "pk", lookup.rhs)
+                )
+            key = _shadow_key(model, spec_name, fields, item)
+            if key is None:
+                continue
+            unique_table = _unique_table(self.connection)
+            try:
+                response = unique_table.get_item(
+                    Key={"key": key},
+                    ConsistentRead=_consistent(self.connection),
+                )
+            except Exception:
+                return None
+            shadow = response.get("Item")
+            if not shadow or "pk" not in shadow:
+                if shadow:
+                    return None  # legacy shadow without pk: scan
+                plan.update(path="unique_shadow", key=spec_name)
+                return []
+            pk_field = model._meta.pk
+            pk_value = pk_field.get_prep_value(shadow["pk"])
+            response = table.get_item(
+                Key={pk_field.column: _to_dynamo(pk_value)},
+                ConsistentRead=_consistent(self.connection),
+            )
+            found = response.get("Item")
+            plan.update(path="unique_shadow", key=spec_name)
+            return [found] if found else []
 
     def _batch_get_full(self, table, items):
         """KEYS_ONLY projection: Query keys, BatchGet full items."""
@@ -926,7 +993,7 @@ class SQLCompiler(BaseSQLCompiler):
         full = []
         for start in range(0, len(keys), 100):
             response = resource.batch_get_item(
-                RequestItems={table.name: {"Keys": keys[start:start+100]}}
+                RequestItems={table.name: {"Keys": keys[start:start+100], "ConsistentRead": _consistent(self.connection)}}
             )
             full.extend(response["Responses"].get(table.name, []))
         return full
@@ -1013,7 +1080,8 @@ class SQLCompiler(BaseSQLCompiler):
                     for start in range(0, len(keys_list), 100):
                         response = resource.batch_get_item(RequestItems={
                             table_name: {
-                                "Keys": keys_list[start:start + 100]
+                                "Keys": keys_list[start:start + 100],
+                                "ConsistentRead": _consistent(self.connection),
                             }
                         })
                         for related in response["Responses"].get(
@@ -1495,7 +1563,8 @@ class SQLCompiler(BaseSQLCompiler):
                     response = resource.batch_get_item(
                         RequestItems={
                             table_name: {
-                                "Keys": [{pk_column: _to_dynamo(pk)} for pk in chunk]
+                                "Keys": [{pk_column: _to_dynamo(pk)} for pk in chunk],
+                                "ConsistentRead": _consistent(self.connection),
                             }
                         }
                     )
@@ -1664,7 +1733,7 @@ class SQLInsertCompiler(BaseInsertCompiler):
             "objects": len(self.query.objs),
         }
         self.connection.last_query_plan = plan
-        logger.info("dynamodb query plan: %s", plan)
+        logger.debug("dynamodb query plan: %s", plan)
         if self.connection.queries_logged:
             self.connection.queries_log.append(
                 {"sql": f"dynamodb {plan}", "time": "0.000"}
