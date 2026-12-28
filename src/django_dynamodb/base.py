@@ -259,26 +259,75 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         )
         if profile_name:
             params["profile_name"] = profile_name
+        for key in (
+            "role_arn", "role_session_name", "external_id",
+            "duration_seconds",
+        ):
+            if options.get(key):
+                params[key] = options[key]
         return params
 
-    def get_new_connection(self, conn_params):
-        conn_params = dict(conn_params)
+    def _boto_session(self, conn_params):
+        """One session shared by resource and transact client.
+
+        Explicit IAM role via OPTIONS role_arn (with optional
+        role_session_name, external_id, duration_seconds),
+        combinable with profile_name as the source credential.
+        Credentials refresh automatically through botocore's
+        AssumeRole fetcher. Without role_arn, boto3's default
+        chain covers the implicit environment role (Lambda,
+        ECS, EC2, EKS IRSA), which stays the recommended
+        production path.
+        """
         profile_name = conn_params.pop("profile_name", None)
+        role_arn = conn_params.pop("role_arn", None)
+        role_session_name = conn_params.pop(
+            "role_session_name", "django-dynamodb"
+        )
+        external_id = conn_params.pop("external_id", None)
+        duration = conn_params.pop("duration_seconds", None)
         self._conn_params = conn_params
-        self._profile_name = profile_name
-        if profile_name:
-            session = boto3.Session(profile_name=profile_name)
-            return session.resource("dynamodb", **conn_params)
-        return boto3.resource("dynamodb", **conn_params)
+        session = boto3.Session(profile_name=profile_name)
+        if role_arn:
+            from botocore.credentials import (
+                AssumeRoleCredentialFetcher,
+                DeferredRefreshableCredentials,
+            )
+
+            fetcher = AssumeRoleCredentialFetcher(
+                client_creator=session.client,
+                source_credentials=session.get_credentials(),
+                role_arn=role_arn,
+                extra_args={
+                    key: value
+                    for key, value in {
+                        "RoleSessionName": role_session_name,
+                        "ExternalId": external_id,
+                        "DurationSeconds": duration,
+                    }.items()
+                    if value
+                },
+            )
+            credentials = DeferredRefreshableCredentials(
+                method="assume-role",
+                refresh_using=fetcher.fetch_credentials,
+            )
+            session._session._credentials = credentials
+        self._session = session
+        return session
+
+    def get_new_connection(self, conn_params):
+        session = self._boto_session(dict(conn_params))
+        return session.resource("dynamodb", **self._conn_params)
 
     def transact_client(self):
         # The resource's meta client carries DynamoDB transform
         # handlers that mangle already-serialized transact items;
-        # transact calls need a plain client.
-        if getattr(self, "_profile_name", None):
-            session = boto3.Session(profile_name=self._profile_name)
-            return session.client("dynamodb", **self._conn_params)
-        return boto3.client("dynamodb", **getattr(self, "_conn_params", {}))
+        # transact calls need a plain client from the same session.
+        session = getattr(self, "_session", None) or boto3.Session()
+        return session.client(
+            "dynamodb", **getattr(self, "_conn_params", {})
+        )
 
     def _set_autocommit(self, autocommit):
         pass

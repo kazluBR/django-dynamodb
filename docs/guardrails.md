@@ -43,3 +43,34 @@ a just-written item regardless of this setting.
 There is no per-model granularity: the option is
 connection-wide, decided before the 0.1.0 OPTIONS
 surface freezes.
+
+## IAM roles
+
+Two paths, no keys in settings either way:
+
+- Implicit environment role, recommended in
+  production: Lambda execution role, ECS task role,
+  EC2 instance profile or EKS IRSA resolve through
+  boto3's default credential chain with no
+  configuration.
+- Explicit assume role for cross-account access:
+
+```python
+DATABASES = {
+    "default": {
+        "ENGINE": "django_dynamodb",
+        "OPTIONS": {
+            "role_arn": "arn:aws:iam::123456789012:role/app",
+            "role_session_name": "my-service",
+            "external_id": "shared-secret-id",
+            "duration_seconds": 3600,
+            # Optional source credential:
+            "profile_name": "source-profile",
+        },
+    }
+}
+```
+
+Credentials refresh automatically before expiry
+through botocore, and one session is shared between
+the resource and the transact client.

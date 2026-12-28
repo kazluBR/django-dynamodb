@@ -79,9 +79,14 @@ class ConnectionParamsTests(unittest.TestCase):
         wrapper = make_wrapper(
             REGION="us-east-1", ENDPOINT_URL="http://localhost:8000"
         )
-        with mock.patch.object(backend_base.boto3, "resource") as resource:
+        session = mock.Mock()
+        with mock.patch.object(
+            backend_base.boto3, "Session", return_value=session
+        ) as session_class:
             wrapper.get_new_connection(wrapper.get_connection_params())
-        resource.assert_called_once_with(
+        # Default credential chain: session without profile.
+        session_class.assert_called_once_with(profile_name=None)
+        session.resource.assert_called_once_with(
             "dynamodb",
             region_name="us-east-1",
             endpoint_url="http://localhost:8000",
