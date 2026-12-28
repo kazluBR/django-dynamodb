@@ -50,6 +50,19 @@ class GuardrailTests(unittest.TestCase):
         self.options["strict_scan"] = True
         with self.assertRaises(NotSupportedError):
             list(Author.objects.filter(name="Ada"))
+        # Full listing still works under strict mode.
+        Author.objects.create(name="Ada")
+        self.assertEqual(len(list(Author.objects.all())), 1)
+
+    def test_full_listing_scan_is_debug_not_warning(self):
+        Author.objects.create(name="Ada")
+        with self.assertLogs(
+            "django.db.backends.dynamodb", level="DEBUG"
+        ) as logs:
+            list(Author.objects.all())
+        self.assertFalse(
+            any("WARNING" in line for line in logs.output)
+        )
 
     def test_unique_lookup_via_shadow_no_scan(self):
         Member.objects.create(

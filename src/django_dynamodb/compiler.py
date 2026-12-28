@@ -936,21 +936,40 @@ class SQLCompiler(BaseSQLCompiler):
             )
         if items is None:
             options = self.connection.settings_dict.get("OPTIONS") or {}
-            if options.get("strict_scan"):
+            # Filtered scan: an index could fix it, warn (and
+            # strict mode refuses). Full listing has no
+            # corrective action, DEBUG only, strict allows.
+            filtered = bool(query.where.children)
+            if filtered and options.get("strict_scan"):
                 raise NotSupportedError(
-                    f"Scan on {table_name} refused by strict_scan; "
-                    "add an index or a unique field lookup."
+                    f"Filtered scan on {table_name} refused by "
+                    "strict_scan; add an index or a unique field "
+                    "lookup."
                 )
             items = _scan_all(table, _consistent(self.connection))
             plan.update(path="scan", evaluated=len(items))
-            shape = (table_name, tuple(sorted(
-                lookup.lhs.target.column for lookup in exact_lookups
-            )))
-            if shape not in _warned_scans:
-                _warned_scans.add(shape)
-                logger.warning(
-                    "dynamodb scan on %s (%s): evaluated %s items; "
-                    "cost grows with table size",
+            max_items = options.get("scan_max_items")
+            if max_items and len(items) > int(max_items):
+                raise NotSupportedError(
+                    f"Scan on {table_name} evaluated {len(items)} "
+                    f"items, above scan_max_items={max_items}."
+                )
+            if filtered:
+                shape = (table_name, tuple(sorted(
+                    lookup.lhs.target.column
+                    for lookup in exact_lookups
+                )))
+                if shape not in _warned_scans:
+                    _warned_scans.add(shape)
+                    logger.warning(
+                        "dynamodb scan on %s (%s): evaluated %s "
+                        "items; add an index for this filter",
+                        table_name, model._meta.label, len(items),
+                    )
+            else:
+                logger.debug(
+                    "dynamodb full listing scan on %s (%s): "
+                    "evaluated %s items",
                     table_name, model._meta.label, len(items),
                 )
         self._record_plan(plan)
