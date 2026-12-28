@@ -810,6 +810,28 @@ class SQLCompiler(BaseSQLCompiler):
         visit(self.query.where)
         return found
 
+    def _related_exact_lookups(self, base_alias):
+        found = []
+
+        def visit(node):
+            if not isinstance(node, WhereNode) or node.negated:
+                return
+            if node.connector != "AND":
+                return
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    visit(child)
+                elif (
+                    isinstance(child, Lookup)
+                    and child.lookup_name == "exact"
+                    and isinstance(child.lhs, Col)
+                    and child.lhs.alias != base_alias
+                ):
+                    found.append(child)
+
+        visit(self.query.where)
+        return found
+
     def _fetch_items(self, for_aggregation=False):
         """Fetch base-table items for this query, applying where/order/slice."""
         query = self.query
@@ -894,6 +916,35 @@ class SQLCompiler(BaseSQLCompiler):
         if items is None:
             for lookup in self._top_level_in_lookups(base_alias):
                 field = lookup.lhs.target
+                if field.column == pk_field.column and isinstance(
+                    lookup.rhs, (list, tuple, set, frozenset)
+                ):
+                    # pk__in: BatchGetItem, never Scan. M2M set()
+                    # arrives here.
+                    keys = [
+                        {pk_field.column: _to_dynamo(
+                            pk_field.get_prep_value(
+                                getattr(value, "pk", value)
+                            )
+                        )}
+                        for value in lookup.rhs
+                    ]
+                    items = []
+                    resource = _resource(self.connection)
+                    for start in range(0, len(keys), 100):
+                        response = resource.batch_get_item(
+                            RequestItems={table_name: {
+                                "Keys": keys[start:start + 100],
+                                "ConsistentRead": _consistent(
+                                    self.connection
+                                ),
+                            }}
+                        )
+                        items.extend(
+                            response["Responses"].get(table_name, [])
+                        )
+                    plan.update(path="batch_get_in", values=len(keys))
+                    break
                 if getattr(field, "many_to_one", False):
                     # prefetch_related arrives as fk__in=[...]:
                     # one GSI Query per value instead of a Scan.
@@ -930,6 +981,32 @@ class SQLCompiler(BaseSQLCompiler):
                         values=len(rhs_values),
                     )
                     break
+        if items is None:
+            for lookup in self._related_exact_lookups(base_alias):
+                evaluator = _WhereEvaluator(self)
+                matching = evaluator._chain_matching_base_pks(lookup)
+                keys = [
+                    {pk_field.column: _to_dynamo(
+                        pk_field.get_prep_value(pk)
+                    )}
+                    for pk in matching
+                ]
+                items = []
+                resource = _resource(self.connection)
+                for start in range(0, len(keys), 100):
+                    response = resource.batch_get_item(
+                        RequestItems={table_name: {
+                            "Keys": keys[start:start + 100],
+                            "ConsistentRead": _consistent(
+                                self.connection
+                            ),
+                        }}
+                    )
+                    items.extend(
+                        response["Responses"].get(table_name, [])
+                    )
+                plan.update(path="related_chain_batch_get")
+                break
         if items is None:
             items = self._unique_shadow_lookup(
                 model, table, exact_lookups, plan
