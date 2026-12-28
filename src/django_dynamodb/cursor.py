@@ -9,6 +9,8 @@ class DatabaseCursor:
         self.connection = connection
         self.results = []
         self.index = 0
+        self.description = None
+        self.rowcount = -1
 
     def execute(self, query, params=None):
         query_lower = query.lower()
@@ -195,3 +197,5 @@ class DatabaseCursor:
     def close(self):
         self.results = []
         self.index = 0
+        self.description = None
+        self.rowcount = -1

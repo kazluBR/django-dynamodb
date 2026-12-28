@@ -14,7 +14,7 @@ class DatabaseOperations(BaseDatabaseOperations):
     def last_insert_id(self, cursor, table_name, pk_name):
         return None
 
-    def sql_flush(self, style, tables, sequences, allow_cascade=False):
+    def sql_flush(self, style, tables, sequences=None, allow_cascade=False, reset_sequences=False):
         # Flush by scan-delete, executed here; no SQL exists
         # to return. Used by TransactionTestCase and the
         # flush command.

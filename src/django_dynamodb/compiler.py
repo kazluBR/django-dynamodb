@@ -292,6 +292,35 @@ def _eval_expression(expression, item, model):
         if internal in ("FloatField", "DecimalField"):
             return float(value)
         return str(value)
+    if name.startswith("Extract"):
+        value = _eval_expression(
+            expression.source_expressions[0], item, model
+        )
+        if value is None:
+            return None
+        if isinstance(value, str):
+            import datetime as _dt
+            value = _dt.datetime.fromisoformat(value)
+        attr = {
+            "ExtractYear": "year", "ExtractMonth": "month",
+            "ExtractDay": "day", "ExtractHour": "hour",
+            "ExtractMinute": "minute", "ExtractSecond": "second",
+            "ExtractWeekDay": None, "ExtractQuarter": None,
+        }.get(name)
+        if name == "ExtractWeekDay":
+            return value.isoweekday() % 7 + 1
+        if name == "ExtractQuarter":
+            return (value.month - 1) // 3 + 1
+        if attr is None:
+            raise NotSupportedError(
+                f"Expression {name} is not supported by the "
+                "DynamoDB backend."
+            )
+        return getattr(value, attr)
+    if name == "Now":
+        import datetime as _dt
+        from django.utils import timezone
+        return timezone.now()
     if name in ("Lower", "Upper", "Length", "Abs", "Concat"):
         values = [
             _eval_expression(source, item, model)
@@ -461,10 +490,11 @@ class _WhereEvaluator:
 
     def _scan_model(self, model):
         resource = _resource(self.compiler.connection)
-        table = resource.Table(
-            table_name_for(self.compiler.connection, model)
+        table_name = table_name_for(self.compiler.connection, model)
+        table = resource.Table(table_name)
+        return self.compiler._apply_overlay(
+            _scan_all(table), table_name, model._meta.pk.column
         )
-        return _scan_all(table)
 
     def _chain_matching_base_pks(self, lookup, rhs_override=None):
         cache_key = ("chain", id(lookup), rhs_override is not None)
@@ -706,6 +736,10 @@ class SQLCompiler(BaseSQLCompiler):
     def _record_plan(self, plan):
         self.connection.last_query_plan = plan
         logger.info("dynamodb query plan: %s", plan)
+        if self.connection.queries_logged:
+            self.connection.queries_log.append(
+                {"sql": f"dynamodb {plan}", "time": "0.000"}
+            )
 
     def _top_level_in_lookups(self, base_alias):
         found = []
@@ -889,12 +923,12 @@ class SQLCompiler(BaseSQLCompiler):
             full.extend(response["Responses"].get(table.name, []))
         return full
 
-    def _apply_overlay(self, items, table_name):
+    def _apply_overlay(self, items, table_name, pk_column=None):
         """Read your own buffered writes inside atomic()."""
         overlay = self.connection.overlay_for(table_name)
         if not overlay:
             return items
-        pk_column = self.query.model._meta.pk.column
+        pk_column = pk_column or self.query.model._meta.pk.column
         by_pk = {}
         for item in items:
             by_pk[_to_dynamo(item.get(pk_column))] = dict(item)
@@ -1368,7 +1402,10 @@ class SQLCompiler(BaseSQLCompiler):
                     table = resource.Table(
                         table_name_for(self.connection, related_model)
                     )
-                    scans[related_model] = _scan_all(table)
+                    scans[related_model] = self._apply_overlay(
+                        _scan_all(table), table.name,
+                        related_model._meta.pk.column,
+                    )
                 related_rows = scans[related_model]
                 expanded = []
                 for context in contexts:
@@ -1620,6 +1657,10 @@ class SQLInsertCompiler(BaseInsertCompiler):
         }
         self.connection.last_query_plan = plan
         logger.info("dynamodb query plan: %s", plan)
+        if self.connection.queries_logged:
+            self.connection.queries_log.append(
+                {"sql": f"dynamodb {plan}", "time": "0.000"}
+            )
 
 
 class SQLUpdateCompiler(SQLCompiler):
