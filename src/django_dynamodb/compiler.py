@@ -552,7 +552,7 @@ def _claim_shadows(connection, model, item):
                 "Item": connection.serialize_item({"key": key}),
                 "ConditionExpression": "attribute_not_exists(#k)",
                 "ExpressionAttributeNames": {"#k": "key"},
-            }})
+            }}, identity=(table.name, "key", key))
             claimed.append(key)
             continue
         try:
@@ -582,7 +582,7 @@ def _release_shadows(connection, keys):
             connection.buffer_write({"Delete": {
                 "TableName": table.name,
                 "Key": connection.serialize_item({"key": key}),
-            }})
+            }}, identity=(table.name, "key", key))
         else:
             table.delete_item(Key={"key": key})
 
@@ -639,23 +639,26 @@ def _fk_checks(connection, model, item):
         if prefix:
             table_name = f"{prefix}_{table_name}"
         pk_column = target._meta.pk.column
-        checks.append({
+        checks.append(({
             "ConditionCheck": {
                 "TableName": table_name,
                 "Key": connection.serialize_item({pk_column: value}),
                 "ConditionExpression": "attribute_exists(#pk)",
                 "ExpressionAttributeNames": {"#pk": pk_column},
             }
-        })
+        }, (table_name, pk_column,
+            str(connection.serialize_item({pk_column: value})[pk_column]))))
     return checks
 
 
 def _transact_or_buffer(connection, transact_items, overlay=None):
     """Buffer inside atomic(); otherwise one TransactWriteItems."""
     if connection.buffering:
-        for index, item in enumerate(transact_items):
+        for index, (item, identity) in enumerate(transact_items):
             connection.buffer_write(
-                item, overlay if index == len(transact_items) - 1 else None
+                item,
+                overlay if index == len(transact_items) - 1 else None,
+                identity=identity,
             )
         return
     client = connection.transact_client()
@@ -1527,7 +1530,7 @@ class SQLInsertCompiler(BaseInsertCompiler):
             try:
                 _transact_or_buffer(
                     self.connection,
-                    _fk_checks(self.connection, model, item) + [{
+                    _fk_checks(self.connection, model, item) + [({
                         "Put": {
                             "TableName": table.name,
                             "Item": self.connection.serialize_item(item),
@@ -1536,7 +1539,11 @@ class SQLInsertCompiler(BaseInsertCompiler):
                                 "#pk": pk_field.column
                             },
                         }
-                    }],
+                    }, (table.name, pk_field.column, str(
+                        self.connection.serialize_item(
+                            {pk_field.column: item[pk_field.column]}
+                        )[pk_field.column]
+                    )))],
                     overlay=(table.name, item[pk_field.column],
                              dict(item), None),
                 )
@@ -1685,7 +1692,7 @@ class SQLUpdateCompiler(SQLCompiler):
                         ),
                         "ConditionExpression": "attribute_not_exists(#k)",
                         "ExpressionAttributeNames": {"#k": "key"},
-                    }})
+                    }}, identity=(table_unique.name, "key", key))
                     continue
                 try:
                     table_unique.put_item(
@@ -1720,7 +1727,10 @@ class SQLUpdateCompiler(SQLCompiler):
             _transact_or_buffer(
                 self.connection,
                 _fk_checks(self.connection, model, merged) + [
-                    {"Update": update_item}
+                    ({"Update": update_item},
+                     (table.name, pk_field.column, str(
+                         update_item["Key"][pk_field.column]
+                     )))
                 ],
                 overlay=(table.name, item[pk_field.column], None, patch),
             )
@@ -1758,12 +1768,16 @@ class SQLDeleteCompiler(SQLCompiler):
         for item in items:
             _transact_or_buffer(
                 self.connection,
-                [{"Delete": {
+                [({"Delete": {
                     "TableName": table.name,
                     "Key": self.connection.serialize_item(
                         {pk_field.column: _to_dynamo(item[pk_field.column])}
                     ),
-                }}],
+                }}, (table.name, pk_field.column, str(
+                    self.connection.serialize_item(
+                        {pk_field.column: _to_dynamo(item[pk_field.column])}
+                    )[pk_field.column]
+                )))],
                 overlay=(table.name, item[pk_field.column], None, None),
             )
             _release_shadows(

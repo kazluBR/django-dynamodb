@@ -1,3 +1,4 @@
+import re
 from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import BaseDatabaseWrapper
 from .operations import DatabaseOperations
@@ -15,85 +16,147 @@ from django.db import IntegrityError
 class Database:
     DataError = Exception
  
-def dedupe_transact_items(buffer):
-    """Collapse operations DynamoDB would reject as duplicates.
+def _parse_update(op):
+    """Parse our generated UpdateExpression into sets/removes."""
+    names = op.get("ExpressionAttributeNames") or {}
+    values = op.get("ExpressionAttributeValues") or {}
+    expression = op["UpdateExpression"]
+    sets, removes = {}, []
+    set_part = re.search(r"SET (.+?)( REMOVE |$)", expression)
+    if set_part:
+        for clause in set_part.group(1).split(", "):
+            name_ref, value_ref = clause.split(" = ")
+            sets[names[name_ref]] = values[value_ref]
+    remove_part = re.search(r"REMOVE (.+)$", expression)
+    if remove_part:
+        removes = [names[ref] for ref in remove_part.group(1).split(", ")]
+    return sets, removes
 
-    Multiple operations on one item are a ValidationException.
-    Repeated ConditionChecks collapse into one; a ConditionCheck
-    on an item the same transaction also writes is dropped,
-    because the write itself is the proof; repeated writes to
-    one item keep only the last, the final committed state.
+
+def _build_update(table, key, sets, removes):
+    names, values, clauses = {}, {}, []
+    for index, (column, value) in enumerate(sets.items()):
+        names[f"#c{index}"] = column
+        values[f":v{index}"] = value
+        clauses.append(f"#c{index} = :v{index}")
+    expression = ""
+    if clauses:
+        expression = "SET " + ", ".join(clauses)
+    if removes:
+        refs = []
+        for index, column in enumerate(removes):
+            names[f"#r{index}"] = column
+            refs.append(f"#r{index}")
+        expression = (expression + " " if expression else "") + (
+            "REMOVE " + ", ".join(refs)
+        )
+    op = {
+        "TableName": table,
+        "Key": key,
+        "UpdateExpression": expression,
+        "ExpressionAttributeNames": names,
+    }
+    if values:
+        op["ExpressionAttributeValues"] = values
+    return {"Update": op}
+
+
+def _merge_writes(first, second, identity):
+    """Merge two sequential writes to one item, or refuse."""
+    table = identity[0]
+    fkind = next(iter(first))
+    skind = next(iter(second))
+    fop, sop = first[fkind], second[skind]
+    if skind == "Put":
+        merged = dict(second["Put"])
+        if fkind == "Put" and fop.get("ConditionExpression"):
+            merged["ConditionExpression"] = fop["ConditionExpression"]
+            merged["ExpressionAttributeNames"] = fop.get(
+                "ExpressionAttributeNames"
+            )
+        return {"Put": merged}
+    if fkind == "Put" and skind == "Update":
+        item = dict(fop["Item"])
+        sets, removes = _parse_update(sop)
+        item.update(sets)
+        for column in removes:
+            item.pop(column, None)
+        merged = dict(fop)
+        merged["Item"] = item
+        return {"Put": merged}
+    if fkind == "Update" and skind == "Update":
+        sets, removes = _parse_update(fop)
+        sets2, removes2 = _parse_update(sop)
+        for column in removes2:
+            sets.pop(column, None)
+            if column not in removes:
+                removes.append(column)
+        for column, value in sets2.items():
+            sets[column] = value
+            if column in removes:
+                removes.remove(column)
+        return _build_update(table, fop["Key"], sets, removes)
+    if skind == "Delete":
+        if fkind == "Put" and fop.get("ConditionExpression"):
+            raise IntegrityError(
+                "Insert followed by delete of the same item in "
+                "one transaction cannot preserve the insert "
+                "condition; split the transaction."
+            )
+        return second
+    if fkind == "Delete" and skind == "Update":
+        sets, removes = _parse_update(sop)
+        item = dict(sop["Key"])
+        item.update(sets)
+        return {"Put": {"TableName": table, "Item": item}}
+    raise IntegrityError(
+        f"Cannot merge {fkind} followed by {skind} on one item "
+        "in a buffered transaction."
+    )
+
+
+def dedupe_transact_items(pairs):
+    """Collapse a buffered transaction to one operation per item.
+
+    pairs are (transact_item, identity) where identity is
+    (table, pk_column, pk_value) known by the compiler, never
+    guessed from the item shape. Repeated ConditionChecks
+    collapse; a check on an item the transaction also Puts or
+    Updates is dropped because the write is the proof; a check
+    against a Delete raises, since the FK target would dangle.
+    Repeated writes merge with sequential semantics.
     """
-    def op_of(entry):
-        for kind in ("Put", "Update", "Delete", "ConditionCheck"):
-            if entry.get(kind) is not None:
-                return kind, entry[kind]
-        return None, None
-
-    def same_item(write, check):
-        wkind, wop = op_of(write)
-        ckind, cop = op_of(check)
-        if wop["TableName"] != cop["TableName"]:
-            return False
-        key = cop["Key"]
-        if wkind == "Put":
-            return all(wop["Item"].get(col) == value
-                       for col, value in key.items())
-        return wop.get("Key") == key
-
-    writes = [e for e in buffer if not e.get("ConditionCheck")]
-    seen_checks = []
-    result = []
-    for entry in buffer:
+    writes = {}
+    order = []
+    checks = []
+    for entry, identity in pairs:
         if entry.get("ConditionCheck"):
-            if any(same_item(w, entry) for w in writes):
-                continue
-            if any(same_item(c, entry) for c in seen_checks):
-                continue
-            seen_checks.append(entry)
-            result.append(entry)
+            checks.append((entry, identity))
+            continue
+        if identity in writes:
+            writes[identity] = _merge_writes(
+                writes[identity], entry, identity
+            )
         else:
-            result.append(entry)
-    # Repeated writes to one item: keep the last. Two writes
-    # target the same item when their keys match, or when a
-    # Put item contains the other write's key.
-    def _put_pk(op):
-        item = op["Item"]
-        for candidate in ("id", "key"):
-            if candidate in item:
-                return (candidate, str(item[candidate]))
-        first = next(iter(item))
-        return (first, str(item[first]))
-
-
-    def write_same(a, b):
-        akind, aop = op_of(a)
-        bkind, bop = op_of(b)
-        if aop["TableName"] != bop["TableName"]:
-            return False
-        if akind == "Put" and bkind == "Put":
-            return _put_pk(aop) == _put_pk(bop)
-        if akind == "Put":
-            return all(aop["Item"].get(c) == v
-                       for c, v in bop["Key"].items())
-        if bkind == "Put":
-            return all(bop["Item"].get(c) == v
-                       for c, v in aop["Key"].items())
-        return aop.get("Key") == bop.get("Key")
-
-    deduped = []
-    for index, entry in enumerate(result):
-        if entry.get("ConditionCheck"):
-            deduped.append(entry)
+            writes[identity] = entry
+            order.append(identity)
+    result = []
+    seen_checks = set()
+    for entry, identity in checks:
+        if identity in seen_checks:
             continue
-        if any(
-            write_same(entry, later)
-            for later in result[index + 1:]
-            if not later.get("ConditionCheck")
-        ):
+        seen_checks.add(identity)
+        write = writes.get(identity)
+        if write is not None:
+            if write.get("Delete"):
+                raise IntegrityError(
+                    "Foreign key target is deleted in the same "
+                    "transaction that references it."
+                )
             continue
-        deduped.append(entry)
-    return deduped
+        result.append(entry)
+    result.extend(writes[identity] for identity in order)
+    return result
 
 
 class DatabaseWrapper(BaseDatabaseWrapper):
@@ -228,8 +291,8 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def buffering(self):
         return self.in_atomic_block
 
-    def buffer_write(self, transact_item, overlay=None):
-        self._write_buffer.append(transact_item)
+    def buffer_write(self, transact_item, overlay=None, identity=None):
+        self._write_buffer.append((transact_item, identity))
         if overlay is not None:
             self._overlay.append(overlay)
 
