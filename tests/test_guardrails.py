@@ -86,3 +86,22 @@ class GuardrailTests(unittest.TestCase):
         self.assertEqual(
             len(list(Author.objects.filter(name="Ada"))), 1
         )
+
+
+class BatchGetInTests(unittest.TestCase):
+    def setUp(self):
+        resource = spike._resource()
+        spike._delete_tables(resource)
+        spike._create_tables(resource)
+
+    def test_pk_in_uses_batch_get_and_dedupes(self):
+
+        first = Author.objects.create(name="Ada")
+        Author.objects.create(name="Alan")
+        result = list(
+            Author.objects.filter(pk__in=[first.pk, first.pk])
+        )
+        self.assertEqual([a.pk for a in result], [first.pk])
+        self.assertEqual(
+            connection.last_query_plan["path"], "batch_get_in"
+        )

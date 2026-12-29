@@ -921,14 +921,16 @@ class SQLCompiler(BaseSQLCompiler):
                 ):
                     # pk__in: BatchGetItem, never Scan. M2M set()
                     # arrives here.
-                    keys = [
-                        {pk_field.column: _to_dynamo(
-                            pk_field.get_prep_value(
-                                getattr(value, "pk", value)
-                            )
-                        )}
-                        for value in lookup.rhs
-                    ]
+                    seen = set()
+                    keys = []
+                    for value in lookup.rhs:
+                        prepared = _to_dynamo(pk_field.get_prep_value(
+                            getattr(value, "pk", value)
+                        ))
+                        marker = repr(prepared)
+                        if marker not in seen:
+                            seen.add(marker)
+                            keys.append({pk_field.column: prepared})
                     items = []
                     resource = _resource(self.connection)
                     for start in range(0, len(keys), 100):
@@ -989,7 +991,7 @@ class SQLCompiler(BaseSQLCompiler):
                     {pk_field.column: _to_dynamo(
                         pk_field.get_prep_value(pk)
                     )}
-                    for pk in matching
+                    for pk in dict.fromkeys(matching)
                 ]
                 items = []
                 resource = _resource(self.connection)
