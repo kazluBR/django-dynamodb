@@ -1040,14 +1040,19 @@ class SQLCompiler(BaseSQLCompiler):
                 )))
                 if shape not in _warned_scans:
                     _warned_scans.add(shape)
-                    substring = any(
-                        isinstance(child, Lookup)
-                        and child.lookup_name in (
-                            "contains", "icontains", "startswith",
-                            "istartswith", "endswith", "iendswith",
+                    def _has_substring(node):
+                        if isinstance(node, Lookup):
+                            return node.lookup_name in (
+                                "contains", "icontains",
+                                "startswith", "istartswith",
+                                "endswith", "iendswith",
+                            )
+                        return any(
+                            _has_substring(child)
+                            for child in getattr(node, "children", [])
                         )
-                        for child in query.where.children
-                    ) or "contains" in str(query.where)
+
+                    substring = _has_substring(query.where)
                     hint = (
                         "text search scans; design a search index "
                         "or use an external search service"
