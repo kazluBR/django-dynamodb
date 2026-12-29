@@ -310,11 +310,21 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         self._wait_gsi(table_name, name, present=True)
 
     def _wait_gsi(self, table_name, index_name, present):
-        """GSI create/delete is async; wait until it settles."""
+        """GSI create/delete is async; wait until it settles.
+
+        Real AWS can take minutes. OPTIONS["gsi_wait_timeout"]
+        seconds, default 900; expiry raises instead of
+        reporting success before the index settles.
+        """
         import time
 
+        from django.db import OperationalError
+
+        options = self.connection.settings_dict.get("OPTIONS") or {}
+        timeout = float(options.get("gsi_wait_timeout", 900))
+        deadline = time.monotonic() + timeout
         client = self._resource().meta.client
-        for _ in range(120):
+        while True:
             table = client.describe_table(TableName=table_name)["Table"]
             gsis = {
                 g["IndexName"]: g.get("IndexStatus", "ACTIVE")
@@ -324,7 +334,15 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 return
             if not present and index_name not in gsis:
                 return
-            time.sleep(0.5)
+            if time.monotonic() >= deadline:
+                raise OperationalError(
+                    f"GSI {index_name} on {table_name} did not "
+                    f"settle within {timeout:g}s "
+                    f"(status {gsis.get(index_name, 'absent')}); "
+                    "raise OPTIONS gsi_wait_timeout and rerun "
+                    "migrate."
+                )
+            time.sleep(min(2.0, max(0.1, deadline - time.monotonic())))
 
     # -- alteration (Task 3.4) -----------------------------------
     def _scan_items(self, table):

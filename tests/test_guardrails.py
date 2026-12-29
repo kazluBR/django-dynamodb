@@ -124,3 +124,31 @@ class IexactShadowTests(unittest.TestCase):
         self.assertEqual(
             connection.last_query_plan["path"], "iexact_shadow"
         )
+
+
+class WaitGsiTests(unittest.TestCase):
+    def test_wait_gsi_expiry_raises(self):
+        from unittest.mock import MagicMock
+
+        from django.db import OperationalError
+
+        from django_dynamodb.schema import DatabaseSchemaEditor
+
+        editor = DatabaseSchemaEditor(connection)
+        client = MagicMock()
+        client.describe_table.return_value = {"Table": {
+            "GlobalSecondaryIndexes": [
+                {"IndexName": "channel-index",
+                 "IndexStatus": "CREATING"}
+            ]
+        }}
+        editor._resource = lambda: MagicMock(
+            meta=MagicMock(client=client)
+        )
+        options = connection.settings_dict.setdefault("OPTIONS", {})
+        options["gsi_wait_timeout"] = 0.2
+        try:
+            with self.assertRaises(OperationalError):
+                editor._wait_gsi("t", "channel-index", present=True)
+        finally:
+            options.pop("gsi_wait_timeout", None)
