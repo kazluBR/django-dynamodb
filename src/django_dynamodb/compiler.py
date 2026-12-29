@@ -519,16 +519,23 @@ class _WhereEvaluator:
         table_name = table_name_for(self.compiler.connection, model)
         table = resource.Table(table_name)
         if field.primary_key:
+            keys = [
+                {field.column: _to_dynamo(field.get_prep_value(value))}
+                for value in dict.fromkeys(values)
+            ]
             rows = []
-            for value in values:
-                response = table.get_item(
-                    Key={field.column: _to_dynamo(
-                        field.get_prep_value(value)
-                    )}
+            for start in range(0, len(keys), 100):
+                response = resource.batch_get_item(
+                    RequestItems={table_name: {
+                        "Keys": keys[start:start + 100],
+                    }}
                 )
-                if response.get("Item"):
-                    rows.append(response["Item"])
-            return rows
+                rows.extend(
+                    response["Responses"].get(table_name, [])
+                )
+            return self.compiler._apply_overlay(
+                rows, table_name, model._meta.pk.column
+            )
         index_name = f"{field.column}-index"
 
         def fetch(value):
