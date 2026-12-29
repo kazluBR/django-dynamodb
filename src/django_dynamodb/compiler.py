@@ -252,8 +252,8 @@ def _eval_expression(expression, item, model):
         return _from_dynamo(field, item.get(field.column))
     if name == "ColPairs":
         return tuple(
-            _from_dynamo(col.target, item.get(col.target.column))
-            for col in expression.cols
+            _from_dynamo(target, item.get(target.column))
+            for target in expression.targets
         )
     if name == "DatabaseDefault":
         return _eval_expression(expression.expression, item, model)
@@ -507,6 +507,61 @@ class _WhereEvaluator:
             return field.related_model
         return field.related_model
 
+    def _query_model_by(self, model, field, values):
+        """GSI Query per value, in parallel; None if no index."""
+        if not (
+            getattr(field, "many_to_one", False)
+            or getattr(field, "db_index", False)
+            or field.primary_key
+        ):
+            return None
+        resource = _resource(self.compiler.connection)
+        table_name = table_name_for(self.compiler.connection, model)
+        table = resource.Table(table_name)
+        if field.primary_key:
+            keys = [
+                {field.column: _to_dynamo(field.get_prep_value(value))}
+                for value in dict.fromkeys(values)
+            ]
+            rows = []
+            for start in range(0, len(keys), 100):
+                response = resource.batch_get_item(
+                    RequestItems={table_name: {
+                        "Keys": keys[start:start + 100],
+                    }}
+                )
+                rows.extend(
+                    response["Responses"].get(table_name, [])
+                )
+            return self.compiler._apply_overlay(
+                rows, table_name, model._meta.pk.column
+            )
+        index_name = f"{field.column}-index"
+
+        def fetch(value):
+            return _query_all(
+                table, index_name, field.column,
+                _to_dynamo(field.get_prep_value(value)),
+            )
+
+        values = list(dict.fromkeys(values))
+        if len(values) <= 1:
+            rows = fetch(values[0]) if values else []
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(
+                max_workers=min(8, len(values))
+            ) as pool:
+                rows = [
+                    row
+                    for chunk in pool.map(fetch, values)
+                    for row in chunk
+                ]
+        return self.compiler._apply_overlay(
+            rows, table_name, model._meta.pk.column
+        )
+
     def _scan_model(self, model):
         resource = _resource(self.compiler.connection)
         table_name = table_name_for(self.compiler.connection, model)
@@ -525,9 +580,16 @@ class _WhereEvaluator:
         if isinstance(rhs, (list, tuple)):
             rhs = [getattr(v, "pk", v) for v in rhs]
         pk_field = model._meta.pk
+        rows = None
+        if lookup.lookup_name == "exact":
+            rows = self._query_model_by(
+                model, lookup.lhs.target, [rhs]
+            )
+        if rows is None:
+            rows = self._scan_model(model)
         current = {
             _from_dynamo(pk_field, row.get(pk_field.column))
-            for row in self._scan_model(model)
+            for row in rows
             if _apply_lookup(
                 lookup.lookup_name,
                 _from_dynamo(
@@ -547,9 +609,14 @@ class _WhereEvaluator:
                 # FK lives on the parent model pointing at the
                 # current alias: parent rows whose FK is in the
                 # current set.
+                rows = self._query_model_by(
+                    parent_model, field, current
+                )
+                if rows is None:
+                    rows = self._scan_model(parent_model)
                 current = {
                     _from_dynamo(parent_pk, row.get(parent_pk.column))
-                    for row in self._scan_model(parent_model)
+                    for row in rows
                     if _from_dynamo(field, row.get(field.column))
                     in current
                 }
@@ -557,9 +624,12 @@ class _WhereEvaluator:
                 # Reverse/M2M: FK lives on the current model
                 # pointing at the parent.
                 fk = field.field
+                rows = self._query_model_by(model, pk_field, current)
+                if rows is None:
+                    rows = self._scan_model(model)
                 current = {
                     _from_dynamo(fk, row.get(fk.column))
-                    for row in self._scan_model(model)
+                    for row in rows
                     if _from_dynamo(pk_field, row.get(pk_field.column))
                     in current
                 }
@@ -1012,13 +1082,29 @@ class SQLCompiler(BaseSQLCompiler):
                             row[0]
                             for chunk in rows for row in chunk
                         ]
-                    for value in rhs_values:
-                        rhs = field.get_prep_value(
-                            getattr(value, "pk", value)
+                    prepared = list(dict.fromkeys(
+                        field.get_prep_value(getattr(value, "pk", value))
+                        for value in rhs_values
+                    ))
+
+                    def fetch(rhs):
+                        return _query_all(
+                            table, index_name, field.column, rhs
                         )
-                        items.extend(
-                            _query_all(table, index_name, field.column, rhs)
-                        )
+
+                    if len(prepared) <= 1:
+                        items = fetch(prepared[0]) if prepared else []
+                    else:
+                        from concurrent.futures import ThreadPoolExecutor
+
+                        with ThreadPoolExecutor(
+                            max_workers=min(16, len(prepared))
+                        ) as pool:
+                            items = [
+                                row
+                                for chunk in pool.map(fetch, prepared)
+                                for row in chunk
+                            ]
                     items = self._batch_get_full(table, items)
                     plan.update(
                         path="gsi_query_in",
