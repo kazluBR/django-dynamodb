@@ -1,98 +1,89 @@
-# django-dynamodb-backend
+# django-dynamodb
 
-An experimental Django database backend for Amazon DynamoDB. The goal is a
-real backend, used through Django models and the ORM with no changes in the
-other application layers, instead of a separate DynamoDB model layer.
+A real Django database backend for Amazon DynamoDB. You change the
+`ENGINE` and keep using Django models, the ORM, migrations, auth,
+sessions and the Admin. No separate DynamoDB model layer, no contrib
+app swaps.
 
-## Status: alpha
+## Status
 
-This is an alpha release, published to claim the distribution name
-while the project completes its hardening phase. It is installable
-and usable for evaluation, but it is not production ready yet.
+Version 0.1.0 is the first functional release. It was validated on
+real AWS with a bookstore sample covering catalog, login, orders and
+the Admin, plus the official Django test suite matrix in
+[docs/django-test-suite.md](docs/django-test-suite.md). The API can
+still change before 1.0.0.
 
-What already works, with tests: CRUD through the ORM with no changes
-in the other application layers, relationships including reverse
-relations and many-to-many, unique and check constraints, bulk
-operations, buffered transactions with savepoints and foreign key
-integrity checks, migrations creating and altering tables and GSIs,
-introspection and inspectdb, test database creation by table prefix,
-aggregation and annotation, and common expressions in filters,
-updates and annotations. The basic Django Admin runs on DynamoDB
-without swapping any contrib app.
+## Support
 
-What is still missing: the hardening phase with the full contrib
-flow, the Django test suite matrix, scan guardrails and telemetry,
-and explicit IAM role assumption. Unsupported operations refuse
-explicitly with `NotSupportedError` instead of returning wrong
-results, and scans log a warning naming the table.
+| Component | Versions |
+| --- | --- |
+| Python | 3.10 and newer |
+| Django | 5.2 LTS, 6.1 |
+| DynamoDB | AWS, DynamoDB Local, moto |
 
-Do not use it for real data yet.
+## Quick start
 
-## Running the tests
-
-Declared Django support is 5.2 LTS and 6.1, with 6.1 as the
-development reference. The suite is validated on Django 6.1.4 and
-5.2.20 with Python 3.12.
-
-From the repository root, with Django, boto3 and moto installed:
-
-```powershell
-python -m unittest discover -s tests -v
+```bash
+pip install django-dynamodb
 ```
-
-Without `DYNAMODB_ENDPOINT_URL` set, the tests run against moto
-in-process. With it set to a DynamoDB Local endpoint and fake AWS
-credentials in the environment, the same tests run against that
-endpoint.
-
-## Configuration
-
-Point `DATABASES` at the backend. No credentials go in settings: boto3
-resolves them through its default credential chain (environment variables,
-shared config or credentials files, a named profile, or an IAM role). The
-backend refuses `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` keys in
-`DATABASES` so keys cannot end up committed to source control.
 
 ```python
 DATABASES = {
     "default": {
         "ENGINE": "django_dynamodb",
-        "PREFIX_NAME": "sample",
-        "REGION": "us-east-1",
-        # Optional, for DynamoDB Local or another local endpoint:
-        # "ENDPOINT_URL": "http://localhost:8000",
-        # Optional, to select a profile from the shared AWS config:
-        # "PROFILE_NAME": "my-profile",
+        "NAME": "myapp",
+        "PREFIX_NAME": "myapp",
+        "OPTIONS": {"region_name": "us-east-1"},
     }
 }
 ```
 
-`REGION`, `ENDPOINT_URL` and `PROFILE_NAME` can also be given through the
-standard `OPTIONS` dict as `region_name`, `endpoint_url` and `profile_name`.
+Then run `python manage.py migrate` as usual. Tables and GSIs are
+created from your models: one prefixed table per model, a GSI per
+foreign key and `db_index` field, on-demand billing by default.
+Provisioning on real AWS takes minutes because GSI creation is
+asynchronous; the schema editor waits for indexes to settle.
 
-For local development against DynamoDB Local, set the endpoint and provide
-fake credentials through environment variables, for example in PowerShell:
+UUID primary keys are the recommended default for new models.
+AutoField works through an atomic counter for contrib compatibility.
 
-```powershell
-$env:DYNAMODB_ENDPOINT_URL = "http://localhost:8000"
-$env:AWS_ACCESS_KEY_ID = "fake"
-$env:AWS_SECRET_ACCESS_KEY = "fake"
-$env:AWS_REGION = "us-east-1"
-python manage.py check
-```
+## How queries map
 
-The sample project in `sample/` reads `DYNAMODB_ENDPOINT_URL`, `AWS_REGION`
-and `DJANGO_SECRET_KEY` from the environment.
+Exact primary key lookups use GetItem. Foreign key, `db_index` and
+`Meta.indexes` filters use GSI Query. Unique field lookups resolve
+through shadow items, including `iexact`. Everything else falls back
+to Scan with in-memory evaluation, and a filtered Scan logs a
+warning because an index could fix it. Text search scans; design a
+search index or use an external search service.
 
-## Security note
+Transactions are buffered and flushed as one TransactWriteItems at
+commit, limited to 100 items and 4 MB by DynamoDB. Larger bulk work
+must be sliced by hand. There is no pessimistic locking;
+`select_for_update()` is a documented no-op and the pattern is
+conditional writes with a version field. See
+[docs/locking.md](docs/locking.md) and
+[docs/guardrails.md](docs/guardrails.md).
 
-Never commit AWS credentials or a real Django `SECRET_KEY` to this
-repository. An AWS access key was committed in the sample settings in an
-early prototype commit. Removing it from the current code does not revoke
-it: that key must be revoked or rotated in IAM, and it remains in the git
-history until the history is rewritten. Treat any credential that has been
-committed as compromised.
+## When not to use it
+
+Relational workloads that lean on joins, complex aggregation over
+large tables, full-text search, or strict serializable transactions
+belong on a relational database. This backend declares its limits
+and refuses unsupported operations explicitly instead of returning
+wrong results. See [docs/limitations.md](docs/limitations.md) and
+[docs/comparison.md](docs/comparison.md).
+
+## Documentation
+
+- [Configuration](docs/configuration.md)
+- [Guardrails and telemetry](docs/guardrails.md)
+- [Locking](docs/locking.md)
+- [Limitations](docs/limitations.md)
+- [Comparison](docs/comparison.md)
+- [Django test suite matrix](docs/django-test-suite.md)
+- [Test database creation](docs/test-creation.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
-BSD 3-Clause. See `LICENSE`.
+BSD 3-Clause, the same license as Django.

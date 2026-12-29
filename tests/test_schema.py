@@ -82,9 +82,9 @@ class SchemaEditorTests(unittest.TestCase):
     def test_provisioned_billing_applies_to_table_and_gsis(self):
         original = connection.settings_dict.get("OPTIONS")
         connection.settings_dict["OPTIONS"] = {
-            "BILLING_MODE": "PROVISIONED",
-            "READ_CAPACITY": 7,
-            "WRITE_CAPACITY": 3,
+            "billing_mode": "PROVISIONED",
+            "read_capacity": 7,
+            "write_capacity": 3,
         }
         try:
             with connection.schema_editor() as editor:

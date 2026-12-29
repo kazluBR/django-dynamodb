@@ -12,7 +12,7 @@ Conventions (Task 3.3 decisions):
   configurable via DATABASES OPTIONS and applies to the
   table and every GSI.
 - GSI projection defaults to KEYS_ONLY and is configurable
-  per index via OPTIONS["GSI_PROJECTION"].
+  per index via OPTIONS["gsi_projection"].
 - More than 20 GSIs on one table is a clear migration
   error, never a silent Scan fallback.
 """
@@ -79,20 +79,20 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
 
     def _billing_kwargs(self):
         options = self._options()
-        mode = options.get("BILLING_MODE", "PAY_PER_REQUEST")
+        mode = options.get("billing_mode", "PAY_PER_REQUEST")
         if mode == "PAY_PER_REQUEST":
             return {"BillingMode": "PAY_PER_REQUEST"}, None
         if mode == "PROVISIONED":
             throughput = {
-                "ReadCapacityUnits": int(options.get("READ_CAPACITY", 5)),
-                "WriteCapacityUnits": int(options.get("WRITE_CAPACITY", 5)),
+                "ReadCapacityUnits": int(options.get("read_capacity", 5)),
+                "WriteCapacityUnits": int(options.get("write_capacity", 5)),
             }
             return {"BillingMode": "PROVISIONED",
                     "ProvisionedThroughput": throughput}, throughput
-        raise NotSupportedError(f"Unknown BILLING_MODE {mode!r}.")
+        raise NotSupportedError(f"Unknown billing_mode {mode!r}.")
 
     def _projection(self, index_name):
-        config = self._options().get("GSI_PROJECTION", "KEYS_ONLY")
+        config = self._options().get("gsi_projection", "KEYS_ONLY")
         if isinstance(config, dict):
             config = config.get(index_name, "KEYS_ONLY")
         if config in ("KEYS_ONLY", "ALL"):
@@ -101,7 +101,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             return {"ProjectionType": "INCLUDE",
                     "NonKeyAttributes": list(config)}
         raise NotSupportedError(
-            f"Unknown GSI_PROJECTION {config!r} for {index_name}."
+            f"Unknown gsi_projection {config!r} for {index_name}."
         )
 
     def _resource(self):
