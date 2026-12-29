@@ -1082,13 +1082,29 @@ class SQLCompiler(BaseSQLCompiler):
                             row[0]
                             for chunk in rows for row in chunk
                         ]
-                    for value in rhs_values:
-                        rhs = field.get_prep_value(
-                            getattr(value, "pk", value)
+                    prepared = list(dict.fromkeys(
+                        field.get_prep_value(getattr(value, "pk", value))
+                        for value in rhs_values
+                    ))
+
+                    def fetch(rhs):
+                        return _query_all(
+                            table, index_name, field.column, rhs
                         )
-                        items.extend(
-                            _query_all(table, index_name, field.column, rhs)
-                        )
+
+                    if len(prepared) <= 1:
+                        items = fetch(prepared[0]) if prepared else []
+                    else:
+                        from concurrent.futures import ThreadPoolExecutor
+
+                        with ThreadPoolExecutor(
+                            max_workers=min(16, len(prepared))
+                        ) as pool:
+                            items = [
+                                row
+                                for chunk in pool.map(fetch, prepared)
+                                for row in chunk
+                            ]
                     items = self._batch_get_full(table, items)
                     plan.update(
                         path="gsi_query_in",
