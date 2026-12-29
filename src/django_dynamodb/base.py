@@ -324,10 +324,16 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         # The resource's meta client carries DynamoDB transform
         # handlers that mangle already-serialized transact items;
         # transact calls need a plain client from the same session.
-        session = getattr(self, "_session", None) or boto3.Session()
-        return session.client(
-            "dynamodb", **getattr(self, "_conn_params", {})
-        )
+        # Cached: building a client per transaction is pure RTT
+        # and setup cost on the write path.
+        client = getattr(self, "_transact_client", None)
+        if client is None:
+            session = getattr(self, "_session", None) or boto3.Session()
+            client = session.client(
+                "dynamodb", **getattr(self, "_conn_params", {})
+            )
+            self._transact_client = client
+        return client
 
     def _set_autocommit(self, autocommit):
         pass

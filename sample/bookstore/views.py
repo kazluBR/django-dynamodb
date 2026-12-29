@@ -50,5 +50,7 @@ def create_order(request, pk):
 
 @login_required
 def my_orders(request):
-    orders = Order.objects.filter(customer=request.user)
+    orders = Order.objects.filter(
+        customer=request.user
+    ).prefetch_related("items__book")
     return render(request, "bookstore/my_orders.html", {"orders": orders})
