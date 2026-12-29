@@ -1040,10 +1040,25 @@ class SQLCompiler(BaseSQLCompiler):
                 )))
                 if shape not in _warned_scans:
                     _warned_scans.add(shape)
+                    substring = any(
+                        isinstance(child, Lookup)
+                        and child.lookup_name in (
+                            "contains", "icontains", "startswith",
+                            "istartswith", "endswith", "iendswith",
+                        )
+                        for child in query.where.children
+                    ) or "contains" in str(query.where)
+                    hint = (
+                        "text search scans; design a search index "
+                        "or use an external search service"
+                        if substring else
+                        "add an index for this filter"
+                    )
                     logger.warning(
                         "dynamodb scan on %s (%s): evaluated %s "
-                        "items; add an index for this filter",
+                        "items; %s",
                         table_name, model._meta.label, len(items),
+                        hint,
                     )
             else:
                 logger.debug(
