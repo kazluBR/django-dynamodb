@@ -606,6 +606,34 @@ def _shadow_key(model, spec_name, fields, item):
     return "|".join([model._meta.label, spec_name] + values)
 
 
+def _iexact_keys(model, item):
+    """Lowercase shadow keys for single-field string uniques.
+
+    Lets username__iexact resolve without Scan; the item
+    is an index entry, not a uniqueness claim.
+    """
+    keys = []
+    for spec_name, fields in _unique_specs(model):
+        if len(fields) != 1:
+            continue
+        value = item.get(fields[0].column)
+        if isinstance(value, str):
+            keys.append(
+                f"{model._meta.label}|{spec_name}|iexact|"
+                f"{value.lower()}"
+            )
+    return keys
+
+
+def _all_shadow_keys(model, item):
+    keys = {
+        key
+        for spec_name, fields in _unique_specs(model)
+        if (key := _shadow_key(model, spec_name, fields, item))
+    }
+    return keys | set(_iexact_keys(model, item))
+
+
 def _unique_table(connection):
     prefix = connection.settings_dict.get("PREFIX_NAME") or ""
     name = f"{prefix}_{UNIQUE_TABLE_SUFFIX}" if prefix else UNIQUE_TABLE_SUFFIX
@@ -651,6 +679,21 @@ def _claim_shadows(connection, model, item):
                 f"Duplicate value for unique constraint {spec_name!r} "
                 f"on {model._meta.label}."
             ) from error
+    for key in _iexact_keys(model, item):
+        if table is None:
+            table = _unique_table(connection)
+        payload = {
+            "key": key,
+            "pk": str(item.get(model._meta.pk.column)),
+        }
+        if connection.buffering:
+            connection.buffer_write({"Put": {
+                "TableName": table.name,
+                "Item": connection.serialize_item(payload),
+            }}, identity=(table.name, "key", key))
+        else:
+            table.put_item(Item=payload)
+        claimed.append(key)
     return claimed
 
 
@@ -810,6 +853,28 @@ class SQLCompiler(BaseSQLCompiler):
         visit(self.query.where)
         return found
 
+    def _related_exact_lookups(self, base_alias):
+        found = []
+
+        def visit(node):
+            if not isinstance(node, WhereNode) or node.negated:
+                return
+            if node.connector != "AND":
+                return
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    visit(child)
+                elif (
+                    isinstance(child, Lookup)
+                    and child.lookup_name == "exact"
+                    and isinstance(child.lhs, Col)
+                    and child.lhs.alias != base_alias
+                ):
+                    found.append(child)
+
+        visit(self.query.where)
+        return found
+
     def _fetch_items(self, for_aggregation=False):
         """Fetch base-table items for this query, applying where/order/slice."""
         query = self.query
@@ -894,6 +959,37 @@ class SQLCompiler(BaseSQLCompiler):
         if items is None:
             for lookup in self._top_level_in_lookups(base_alias):
                 field = lookup.lhs.target
+                if field.column == pk_field.column and isinstance(
+                    lookup.rhs, (list, tuple, set, frozenset)
+                ):
+                    # pk__in: BatchGetItem, never Scan. M2M set()
+                    # arrives here.
+                    seen = set()
+                    keys = []
+                    for value in lookup.rhs:
+                        prepared = _to_dynamo(pk_field.get_prep_value(
+                            getattr(value, "pk", value)
+                        ))
+                        marker = repr(prepared)
+                        if marker not in seen:
+                            seen.add(marker)
+                            keys.append({pk_field.column: prepared})
+                    items = []
+                    resource = _resource(self.connection)
+                    for start in range(0, len(keys), 100):
+                        response = resource.batch_get_item(
+                            RequestItems={table_name: {
+                                "Keys": keys[start:start + 100],
+                                "ConsistentRead": _consistent(
+                                    self.connection
+                                ),
+                            }}
+                        )
+                        items.extend(
+                            response["Responses"].get(table_name, [])
+                        )
+                    plan.update(path="batch_get_in", values=len(keys))
+                    break
                 if getattr(field, "many_to_one", False):
                     # prefetch_related arrives as fk__in=[...]:
                     # one GSI Query per value instead of a Scan.
@@ -931,26 +1027,93 @@ class SQLCompiler(BaseSQLCompiler):
                     )
                     break
         if items is None:
+            for lookup in self._related_exact_lookups(base_alias):
+                evaluator = _WhereEvaluator(self)
+                matching = evaluator._chain_matching_base_pks(lookup)
+                keys = [
+                    {pk_field.column: _to_dynamo(
+                        pk_field.get_prep_value(pk)
+                    )}
+                    for pk in dict.fromkeys(matching)
+                ]
+                items = []
+                resource = _resource(self.connection)
+                for start in range(0, len(keys), 100):
+                    response = resource.batch_get_item(
+                        RequestItems={table_name: {
+                            "Keys": keys[start:start + 100],
+                            "ConsistentRead": _consistent(
+                                self.connection
+                            ),
+                        }}
+                    )
+                    items.extend(
+                        response["Responses"].get(table_name, [])
+                    )
+                plan.update(path="related_chain_batch_get")
+                break
+        if items is None:
+            items = self._iexact_shadow_lookup(model, table, plan)
+        if items is None:
             items = self._unique_shadow_lookup(
                 model, table, exact_lookups, plan
             )
         if items is None:
             options = self.connection.settings_dict.get("OPTIONS") or {}
-            if options.get("strict_scan"):
+            # Filtered scan: an index could fix it, warn (and
+            # strict mode refuses). Full listing has no
+            # corrective action, DEBUG only, strict allows.
+            filtered = bool(query.where.children)
+            if filtered and options.get("strict_scan"):
                 raise NotSupportedError(
-                    f"Scan on {table_name} refused by strict_scan; "
-                    "add an index or a unique field lookup."
+                    f"Filtered scan on {table_name} refused by "
+                    "strict_scan; add an index or a unique field "
+                    "lookup."
                 )
             items = _scan_all(table, _consistent(self.connection))
             plan.update(path="scan", evaluated=len(items))
-            shape = (table_name, tuple(sorted(
-                lookup.lhs.target.column for lookup in exact_lookups
-            )))
-            if shape not in _warned_scans:
-                _warned_scans.add(shape)
-                logger.warning(
-                    "dynamodb scan on %s (%s): evaluated %s items; "
-                    "cost grows with table size",
+            max_items = options.get("scan_max_items")
+            if max_items and len(items) > int(max_items):
+                raise NotSupportedError(
+                    f"Scan on {table_name} evaluated {len(items)} "
+                    f"items, above scan_max_items={max_items}."
+                )
+            if filtered:
+                shape = (table_name, tuple(sorted(
+                    lookup.lhs.target.column
+                    for lookup in exact_lookups
+                )))
+                if shape not in _warned_scans:
+                    _warned_scans.add(shape)
+                    def _has_substring(node):
+                        if isinstance(node, Lookup):
+                            return node.lookup_name in (
+                                "contains", "icontains",
+                                "startswith", "istartswith",
+                                "endswith", "iendswith",
+                            )
+                        return any(
+                            _has_substring(child)
+                            for child in getattr(node, "children", [])
+                        )
+
+                    substring = _has_substring(query.where)
+                    hint = (
+                        "text search scans; design a search index "
+                        "or use an external search service"
+                        if substring else
+                        "add an index for this filter"
+                    )
+                    logger.warning(
+                        "dynamodb scan on %s (%s): evaluated %s "
+                        "items; %s",
+                        table_name, model._meta.label, len(items),
+                        hint,
+                    )
+            else:
+                logger.debug(
+                    "dynamodb full listing scan on %s (%s): "
+                    "evaluated %s items",
                     table_name, model._meta.label, len(items),
                 )
         self._record_plan(plan)
@@ -974,6 +1137,62 @@ class SQLCompiler(BaseSQLCompiler):
         if query.is_sliced:
             items = items[query.low_mark:query.high_mark]
         return items
+
+    def _iexact_shadow_lookup(self, model, table, plan):
+        """username__iexact via lowercase shadow, no Scan."""
+        found = []
+
+        def visit(node):
+            if not isinstance(node, WhereNode) or node.negated:
+                return
+            if node.connector != "AND":
+                return
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    visit(child)
+                elif (
+                    isinstance(child, Lookup)
+                    and child.lookup_name == "iexact"
+                    and isinstance(child.lhs, Col)
+                ):
+                    found.append(child)
+
+        visit(self.query.where)
+        for lookup in found:
+            field = lookup.lhs.target
+            for spec_name, fields in _unique_specs(model):
+                if tuple(fields) != (field,):
+                    continue
+                key = (
+                    f"{model._meta.label}|{spec_name}|iexact|"
+                    f"{str(lookup.rhs).lower()}"
+                )
+                try:
+                    response = _unique_table(
+                        self.connection
+                    ).get_item(
+                        Key={"key": key},
+                        ConsistentRead=_consistent(self.connection),
+                    )
+                except Exception:
+                    return None
+                shadow = response.get("Item")
+                if not shadow or "pk" not in shadow:
+                    if shadow:
+                        return None
+                    plan.update(path="iexact_shadow", key=spec_name)
+                    return []
+                pk_field = model._meta.pk
+                response = table.get_item(
+                    Key={pk_field.column: _to_dynamo(
+                        pk_field.get_prep_value(shadow["pk"])
+                    )},
+                    ConsistentRead=_consistent(self.connection),
+                )
+                found_item = response.get("Item")
+                plan.update(path="iexact_shadow", key=spec_name)
+                return [found_item] if found_item else []
+        return None
 
     def _unique_shadow_lookup(self, model, table, exact_lookups, plan):
         """Exact unique lookup via shadow item, no Scan, no GSI."""
@@ -1911,34 +2130,40 @@ class SQLUpdateCompiler(SQLCompiler):
             for column in removes:
                 merged.pop(column, None)
             _check_constraints(model, merged)
-            old_keys = {
-                key
-                for spec_name, fields in _unique_specs(model)
-                if (key := _shadow_key(model, spec_name, fields, item))
-            }
-            new_keys = {
-                key
-                for spec_name, fields in _unique_specs(model)
-                if (key := _shadow_key(model, spec_name, fields, merged))
-            }
+            old_keys = _all_shadow_keys(model, item)
+            new_keys = _all_shadow_keys(model, merged)
             for key in new_keys - old_keys:
                 table_unique = _unique_table(self.connection)
+                payload = {
+                    "key": key,
+                    "pk": str(item.get(pk_field.column)),
+                }
+                iexact = "|iexact|" in key
                 if self.connection.buffering:
-                    self.connection.buffer_write({"Put": {
+                    put = {
                         "TableName": table_unique.name,
-                        "Item": self.connection.serialize_item(
-                            {"key": key}
-                        ),
-                        "ConditionExpression": "attribute_not_exists(#k)",
-                        "ExpressionAttributeNames": {"#k": "key"},
-                    }}, identity=(table_unique.name, "key", key))
+                        "Item": self.connection.serialize_item(payload),
+                    }
+                    if not iexact:
+                        put["ConditionExpression"] = (
+                            "attribute_not_exists(#k)"
+                        )
+                        put["ExpressionAttributeNames"] = {"#k": "key"}
+                    self.connection.buffer_write(
+                        {"Put": put},
+                        identity=(table_unique.name, "key", key),
+                    )
                     continue
                 try:
-                    table_unique.put_item(
-                        Item={"key": key},
-                        ConditionExpression="attribute_not_exists(#k)",
-                        ExpressionAttributeNames={"#k": "key"},
-                    )
+                    kwargs = {"Item": payload}
+                    if not iexact:
+                        kwargs["ConditionExpression"] = (
+                            "attribute_not_exists(#k)"
+                        )
+                        kwargs["ExpressionAttributeNames"] = {
+                            "#k": "key"
+                        }
+                    table_unique.put_item(**kwargs)
                 except ClientError as error:
                     if error.response["Error"]["Code"] != (
                         "ConditionalCheckFailedException"
@@ -2020,12 +2245,7 @@ class SQLDeleteCompiler(SQLCompiler):
                 overlay=(table.name, item[pk_field.column], None, None),
             )
             _release_shadows(
-                self.connection,
-                [
-                    key
-                    for spec_name, fields in _unique_specs(model)
-                    if (key := _shadow_key(model, spec_name, fields, item))
-                ],
+                self.connection, list(_all_shadow_keys(model, item))
             )
         self._record_plan({
             "path": "delete_item",

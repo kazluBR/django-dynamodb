@@ -4,10 +4,12 @@
 
 Everything logs through `django.db.backends.dynamodb`,
 following Django's own pattern. Query plans log at
-DEBUG. A Scan logs at WARNING with table, model and
-evaluated item count, deduplicated per table and query
-shape per process, so a hot path warns once instead of
-flooding.
+DEBUG. A filtered Scan logs at WARNING with table,
+model and evaluated item count, deduplicated per table
+and query shape per process, because an index could
+fix it. A full listing with no filter logs at DEBUG
+only: changelist, FK dropdown and objects.all() have
+no corrective action inside this design.
 
 Silence or harden with standard LOGGING:
 
@@ -21,8 +23,11 @@ LOGGING = {
 
 ## Strict scan mode
 
-`OPTIONS["strict_scan"] = True` refuses any query that
-would Scan, raising NotSupportedError. Exact lookups
+`OPTIONS["strict_scan"] = True` refuses filtered
+queries that would Scan, raising NotSupportedError;
+full listings still work so the Admin does not break.
+`OPTIONS["scan_max_items"]` caps evaluated items for
+both cases with an explicit error. Exact lookups
 on unique fields or unique pairs resolve through the
 unique shadow item to the primary key and then
 GetItem, with no Scan and no extra GSI, so contrib
