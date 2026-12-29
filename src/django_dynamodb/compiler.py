@@ -606,6 +606,34 @@ def _shadow_key(model, spec_name, fields, item):
     return "|".join([model._meta.label, spec_name] + values)
 
 
+def _iexact_keys(model, item):
+    """Lowercase shadow keys for single-field string uniques.
+
+    Lets username__iexact resolve without Scan; the item
+    is an index entry, not a uniqueness claim.
+    """
+    keys = []
+    for spec_name, fields in _unique_specs(model):
+        if len(fields) != 1:
+            continue
+        value = item.get(fields[0].column)
+        if isinstance(value, str):
+            keys.append(
+                f"{model._meta.label}|{spec_name}|iexact|"
+                f"{value.lower()}"
+            )
+    return keys
+
+
+def _all_shadow_keys(model, item):
+    keys = {
+        key
+        for spec_name, fields in _unique_specs(model)
+        if (key := _shadow_key(model, spec_name, fields, item))
+    }
+    return keys | set(_iexact_keys(model, item))
+
+
 def _unique_table(connection):
     prefix = connection.settings_dict.get("PREFIX_NAME") or ""
     name = f"{prefix}_{UNIQUE_TABLE_SUFFIX}" if prefix else UNIQUE_TABLE_SUFFIX
@@ -651,6 +679,21 @@ def _claim_shadows(connection, model, item):
                 f"Duplicate value for unique constraint {spec_name!r} "
                 f"on {model._meta.label}."
             ) from error
+    for key in _iexact_keys(model, item):
+        if table is None:
+            table = _unique_table(connection)
+        payload = {
+            "key": key,
+            "pk": str(item.get(model._meta.pk.column)),
+        }
+        if connection.buffering:
+            connection.buffer_write({"Put": {
+                "TableName": table.name,
+                "Item": connection.serialize_item(payload),
+            }}, identity=(table.name, "key", key))
+        else:
+            table.put_item(Item=payload)
+        claimed.append(key)
     return claimed
 
 
@@ -1010,6 +1053,8 @@ class SQLCompiler(BaseSQLCompiler):
                 plan.update(path="related_chain_batch_get")
                 break
         if items is None:
+            items = self._iexact_shadow_lookup(model, table, plan)
+        if items is None:
             items = self._unique_shadow_lookup(
                 model, table, exact_lookups, plan
             )
@@ -1092,6 +1137,62 @@ class SQLCompiler(BaseSQLCompiler):
         if query.is_sliced:
             items = items[query.low_mark:query.high_mark]
         return items
+
+    def _iexact_shadow_lookup(self, model, table, plan):
+        """username__iexact via lowercase shadow, no Scan."""
+        found = []
+
+        def visit(node):
+            if not isinstance(node, WhereNode) or node.negated:
+                return
+            if node.connector != "AND":
+                return
+            for child in node.children:
+                if isinstance(child, WhereNode):
+                    visit(child)
+                elif (
+                    isinstance(child, Lookup)
+                    and child.lookup_name == "iexact"
+                    and isinstance(child.lhs, Col)
+                ):
+                    found.append(child)
+
+        visit(self.query.where)
+        for lookup in found:
+            field = lookup.lhs.target
+            for spec_name, fields in _unique_specs(model):
+                if tuple(fields) != (field,):
+                    continue
+                key = (
+                    f"{model._meta.label}|{spec_name}|iexact|"
+                    f"{str(lookup.rhs).lower()}"
+                )
+                try:
+                    response = _unique_table(
+                        self.connection
+                    ).get_item(
+                        Key={"key": key},
+                        ConsistentRead=_consistent(self.connection),
+                    )
+                except Exception:
+                    return None
+                shadow = response.get("Item")
+                if not shadow or "pk" not in shadow:
+                    if shadow:
+                        return None
+                    plan.update(path="iexact_shadow", key=spec_name)
+                    return []
+                pk_field = model._meta.pk
+                response = table.get_item(
+                    Key={pk_field.column: _to_dynamo(
+                        pk_field.get_prep_value(shadow["pk"])
+                    )},
+                    ConsistentRead=_consistent(self.connection),
+                )
+                found_item = response.get("Item")
+                plan.update(path="iexact_shadow", key=spec_name)
+                return [found_item] if found_item else []
+        return None
 
     def _unique_shadow_lookup(self, model, table, exact_lookups, plan):
         """Exact unique lookup via shadow item, no Scan, no GSI."""
@@ -2029,34 +2130,40 @@ class SQLUpdateCompiler(SQLCompiler):
             for column in removes:
                 merged.pop(column, None)
             _check_constraints(model, merged)
-            old_keys = {
-                key
-                for spec_name, fields in _unique_specs(model)
-                if (key := _shadow_key(model, spec_name, fields, item))
-            }
-            new_keys = {
-                key
-                for spec_name, fields in _unique_specs(model)
-                if (key := _shadow_key(model, spec_name, fields, merged))
-            }
+            old_keys = _all_shadow_keys(model, item)
+            new_keys = _all_shadow_keys(model, merged)
             for key in new_keys - old_keys:
                 table_unique = _unique_table(self.connection)
+                payload = {
+                    "key": key,
+                    "pk": str(item.get(pk_field.column)),
+                }
+                iexact = "|iexact|" in key
                 if self.connection.buffering:
-                    self.connection.buffer_write({"Put": {
+                    put = {
                         "TableName": table_unique.name,
-                        "Item": self.connection.serialize_item(
-                            {"key": key}
-                        ),
-                        "ConditionExpression": "attribute_not_exists(#k)",
-                        "ExpressionAttributeNames": {"#k": "key"},
-                    }}, identity=(table_unique.name, "key", key))
+                        "Item": self.connection.serialize_item(payload),
+                    }
+                    if not iexact:
+                        put["ConditionExpression"] = (
+                            "attribute_not_exists(#k)"
+                        )
+                        put["ExpressionAttributeNames"] = {"#k": "key"}
+                    self.connection.buffer_write(
+                        {"Put": put},
+                        identity=(table_unique.name, "key", key),
+                    )
                     continue
                 try:
-                    table_unique.put_item(
-                        Item={"key": key},
-                        ConditionExpression="attribute_not_exists(#k)",
-                        ExpressionAttributeNames={"#k": "key"},
-                    )
+                    kwargs = {"Item": payload}
+                    if not iexact:
+                        kwargs["ConditionExpression"] = (
+                            "attribute_not_exists(#k)"
+                        )
+                        kwargs["ExpressionAttributeNames"] = {
+                            "#k": "key"
+                        }
+                    table_unique.put_item(**kwargs)
                 except ClientError as error:
                     if error.response["Error"]["Code"] != (
                         "ConditionalCheckFailedException"
@@ -2138,12 +2245,7 @@ class SQLDeleteCompiler(SQLCompiler):
                 overlay=(table.name, item[pk_field.column], None, None),
             )
             _release_shadows(
-                self.connection,
-                [
-                    key
-                    for spec_name, fields in _unique_specs(model)
-                    if (key := _shadow_key(model, spec_name, fields, item))
-                ],
+                self.connection, list(_all_shadow_keys(model, item))
             )
         self._record_plan({
             "path": "delete_item",

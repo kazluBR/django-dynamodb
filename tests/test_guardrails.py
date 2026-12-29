@@ -105,3 +105,22 @@ class BatchGetInTests(unittest.TestCase):
         self.assertEqual(
             connection.last_query_plan["path"], "batch_get_in"
         )
+
+
+class IexactShadowTests(unittest.TestCase):
+    def setUp(self):
+        resource = spike._resource()
+        spike._delete_tables(resource)
+        spike._delete_extra_tables(resource)
+        spike._create_tables(resource)
+        spike._create_extra_tables(resource)
+
+    def test_iexact_unique_lookup_no_scan(self):
+        Member.objects.create(email="Ada@Example.com", team="core", seat=1)
+        result = list(
+            Member.objects.filter(email__iexact="ada@example.com")
+        )
+        self.assertEqual(len(result), 1)
+        self.assertEqual(
+            connection.last_query_plan["path"], "iexact_shadow"
+        )
