@@ -21,27 +21,32 @@ equivalent.
 
 ## Measured numbers
 
-Bookstore domain, 200 books, real AWS staging, median latency.
-Round trip time was lower on the remeasurement day, so part of
-the general improvement is network; structural gains are
-category filter, my orders and writes.
+Current state, bookstore domain, 200 books, median latency
+in milliseconds, n=10, same load. Caveats: measured from a
+VM outside AWS with variable round trip time, PostgreSQL
+local without round trip, PynamoDB idiomatic with hand
+designed GSIs and denormalization and no contrib apps, this
+backend with stock ORM and integrity checks on.
 
-| Scenario | Before | After 7.2 |
-| --- | --- | --- |
-| Catalog | 488 ms | 326 ms |
-| Search | 897 ms | 440 ms |
-| Category filter | 1868 ms | 1168 ms |
-| Author filter | 605 ms | 403 ms |
-| Book detail | 457 ms | 230 ms |
-| My orders | 8291 ms | 3103 ms |
-| Create order | 796 ms | 245 ms |
-| Create book | 2187 ms | 730 ms |
+| Scenario | django-dynamodb | PynamoDB | PostgreSQL |
+| --- | --- | --- | --- |
+| Catalog | 286 | 140 | 4.6 |
+| Search | 403 | 93 | 1.8 |
+| Category filter | 900 | 198 | 1.8 |
+| Author filter | 346 | 90 | 1.3 |
+| Book detail | 204 | 88 | 0.7 |
+| My orders | 1714 | 1358 | 10.0 |
+| Create order | 217 | 237 | 15.0 |
+| Create book | 682 | 150 | 27.6 |
 
-With fk_integrity_check disabled, latency is similar and write
-capacity drops, 14 to 10 WRU creating an order and 17 to 11
-creating a book. The fast mode saves write cost; it does not
-change the latency order of magnitude. Against idiomatic
-PynamoDB with hand designed GSIs and denormalized author, the
-direct layer still wins raw latency and cost; what this backend
-buys is the stock Django ecosystem, Admin, auth, sessions and
-migrations, on DynamoDB.
+Raw latency is not the argument. Against idiomatic
+PynamoDB the direct layer wins latency and cost; against
+PostgreSQL the worsening is large, even allowing for round
+trip time. What this backend buys is the stock Django
+ecosystem, Admin, auth, sessions and migrations, on
+DynamoDB with near zero idle cost, against an RDS floor
+around US$ 14 per month idle. The niche is existing Django
+leaving relational at moderate, irregular traffic for
+operations and idle cost. Latency critical or high constant
+traffic should stay relational or go access-pattern
+PynamoDB.
