@@ -141,8 +141,21 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         resource = self._resource()
         table_name = self._table_name(model)
         try:
-            resource.meta.client.describe_table(TableName=table_name)
-            return  # idempotent: table already exists
+            existing = resource.meta.client.describe_table(
+                TableName=table_name
+            )["Table"]
+            # Idempotent rerun: GSIs may still be CREATING,
+            # or missing after an interrupted creation.
+            names = {
+                g["IndexName"]
+                for g in existing.get("GlobalSecondaryIndexes", [])
+            }
+            for name, hash_field, range_field in specs:
+                if name in names:
+                    self._wait_gsi(table_name, name, present=True)
+                else:
+                    self._add_gsi(model, name, hash_field, range_field)
+            return
         except resource.meta.client.exceptions.ResourceNotFoundException:
             pass
         pk = model._meta.pk
@@ -270,6 +283,10 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             for g in existing.get("GlobalSecondaryIndexes", [])
         }
         if name in names:
+            # Rerun after a timeout: index may still be
+            # CREATING. Wait for it to settle, never report
+            # success early.
+            self._wait_gsi(table_name, name, present=True)
             return
         if len(names) >= MAX_GSIS:
             raise NotSupportedError(

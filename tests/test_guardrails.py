@@ -152,3 +152,42 @@ class WaitGsiTests(unittest.TestCase):
                 editor._wait_gsi("t", "channel-index", present=True)
         finally:
             options.pop("gsi_wait_timeout", None)
+
+
+class WaitGsiRerunTests(unittest.TestCase):
+    def _editor(self, status):
+        from unittest.mock import MagicMock
+
+        from django_dynamodb.schema import DatabaseSchemaEditor
+
+        editor = DatabaseSchemaEditor(connection)
+        client = MagicMock()
+        client.describe_table.return_value = {"Table": {
+            "GlobalSecondaryIndexes": [
+                {"IndexName": "source-index",
+                 "IndexStatus": status}
+            ]
+        }}
+        editor._resource = lambda: MagicMock(
+            meta=MagicMock(client=client)
+        )
+        editor._table_name = lambda model: "t"
+        return editor, client
+
+    def test_existing_creating_gsi_waits_and_expires(self):
+        from django.db import OperationalError
+
+        editor, client = self._editor("CREATING")
+        options = connection.settings_dict.setdefault("OPTIONS", {})
+        options["gsi_wait_timeout"] = 0.2
+        try:
+            with self.assertRaises(OperationalError):
+                editor._add_gsi(object(), "source-index", None, None)
+        finally:
+            options.pop("gsi_wait_timeout", None)
+        client.update_table.assert_not_called()
+
+    def test_existing_active_gsi_returns_fast(self):
+        editor, client = self._editor("ACTIVE")
+        editor._add_gsi(object(), "source-index", None, None)
+        client.update_table.assert_not_called()
