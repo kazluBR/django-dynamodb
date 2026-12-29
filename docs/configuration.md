@@ -28,14 +28,14 @@ DATABASES = {
 | `role_session_name` | `django-dynamodb` | Assume role session name |
 | `external_id` | none | External ID for assume role |
 | `duration_seconds` | boto3 default | Assume role duration |
-| `BILLING_MODE` | `PAY_PER_REQUEST` | Or provisioned with capacities |
-| `READ_CAPACITY` / `WRITE_CAPACITY` | none | Provisioned throughput |
-| `GSI_PROJECTION` | `KEYS_ONLY` | GSI projection |
+| `billing_mode` | `PAY_PER_REQUEST` | Or provisioned with capacities |
+| `read_capacity` / `write_capacity` | none | Provisioned throughput |
+| `gsi_projection` | `KEYS_ONLY` | GSI projection |
 | `consistent_read` | `False` | Strong reads on base tables, double RCU |
 | `strict_scan` | `False` | Refuse filtered Scan queries |
 | `scan_max_items` | none | Cap evaluated items per Scan |
-| `AGGREGATE_MAX_ITEMS` | `10000` | Cap for in-memory aggregation |
-| `FK_INTEGRITY_CHECK` | `True` | Transactional FK ConditionCheck |
+| `aggregate_max_items` | `10000` | Cap for in-memory aggregation |
+| `fk_integrity_check` | `True` | Transactional FK ConditionCheck |
 | `gsi_wait_timeout` | `900` | Seconds to wait for GSI settling |
 
 Implicit environment roles, Lambda execution role, ECS task role,

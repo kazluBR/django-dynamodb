@@ -11,7 +11,7 @@ Declared limits, with explicit refusals instead of silent breakage:
 - Text search scans. Contains and icontains have no index that
   resolves them; design a search index or use an external service.
 - Aggregation runs in memory over the fetched set, capped by
-  AGGREGATE_MAX_ITEMS.
+  aggregate_max_items.
 - Exists subqueries, RawSQL and extra() are not supported and
   refuse explicitly.
 - GSI reads are eventually consistent, always. consistent_read

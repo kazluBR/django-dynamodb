@@ -748,7 +748,7 @@ def _eval_q(q, model, item):
 def _fk_checks(connection, model, item):
     """ConditionCheck per non-null FK, unless disabled in OPTIONS."""
     options = connection.settings_dict.get("OPTIONS") or {}
-    if not options.get("FK_INTEGRITY_CHECK", True):
+    if not options.get("fk_integrity_check", True):
         return []
     prefix = connection.settings_dict.get("PREFIX_NAME") or ""
     checks = []
@@ -1556,12 +1556,12 @@ class SQLCompiler(BaseSQLCompiler):
 
     def _execute_aggregate(self, single=False):
         options = self.connection.settings_dict.get("OPTIONS") or {}
-        limit = int(options.get("AGGREGATE_MAX_ITEMS", 10000))
+        limit = int(options.get("aggregate_max_items", 10000))
         items = self._fetch_items(for_aggregation=True)
         if len(items) > limit:
             raise NotSupportedError(
                 f"Aggregation over {len(items)} items exceeds "
-                f"AGGREGATE_MAX_ITEMS={limit}; narrow the query "
+                f"aggregate_max_items={limit}; narrow the query "
                 "or raise the configured limit."
             )
         annotations = self.query.annotation_select
