@@ -28,16 +28,22 @@ local without round trip, PynamoDB idiomatic with hand
 designed GSIs and denormalization and no contrib apps, this
 backend with stock ORM and integrity checks on.
 
-| Scenario | django-dynamodb | PynamoDB | PostgreSQL |
-| --- | --- | --- | --- |
-| Catalog | 235 | 140 | 4.6 |
-| Search | 300 | 93 | 1.8 |
-| Category filter | 681 | 198 | 1.8 |
-| Author filter | 264 | 90 | 1.3 |
-| Book detail | 141 | 88 | 0.7 |
-| My orders | 1679 | 1358 | 10.0 |
-| Create order | 272 | 237 | 15.0 |
-| Create book | 821 | 150 | 27.6 |
+| Scenario | django-dynamodb | integrity off | PynamoDB | PostgreSQL |
+| --- | --- | --- | --- | --- |
+| Catalog | 286 | 232 | 140 | 4.6 |
+| Search | 403 | 308 | 93 | 1.8 |
+| Category filter | 900 | 700 | 198 | 1.8 |
+| Author filter | 346 | 263 | 90 | 1.3 |
+| Book detail | 204 | 155 | 88 | 0.7 |
+| My orders | 1714 | 1659 | 1358 | 10.0 |
+| Create order | 217 | 232 | 237 | 15.0 |
+| Create book | 682 | 694 | 150 | 27.6 |
+
+Integrity checks act on writes only. Turning
+fk_integrity_check off does not change latency
+structurally, read differences are round trip drift; the
+real effect is write cost, creating an order drops from
+14 to 10 WRU and creating a book from 17 to 11 WRU.
 
 Raw latency is not the argument. Against idiomatic
 PynamoDB the direct layer wins latency and cost; against
