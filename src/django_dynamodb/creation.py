@@ -17,29 +17,29 @@ from django.db.backends.base.creation import BaseDatabaseCreation
 
 class DatabaseCreation(BaseDatabaseCreation):
     def _test_prefix(self):
-        original = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        original = self.connection.settings_dict.get("NAME") or ""
         test = self.connection.settings_dict.get("TEST") or {}
-        return test.get("PREFIX_NAME") or f"test_{original}".rstrip("_")
+        return test.get("NAME") or f"test_{original}".rstrip("_")
 
     def create_test_db(self, verbosity=1, autoclobber=False,
                        serialize=True, keepdb=False):
         self._original_prefix = self.connection.settings_dict.get(
-            "PREFIX_NAME"
+            "NAME"
         )
-        self.connection.settings_dict["PREFIX_NAME"] = self._test_prefix()
+        self.connection.settings_dict["NAME"] = self._test_prefix()
         from django.core.management import call_command
 
         call_command(
             "migrate", run_syncdb=True, verbosity=0,
             database=self.connection.alias,
         )
-        return self.connection.settings_dict["PREFIX_NAME"]
+        return self.connection.settings_dict["NAME"]
 
     def destroy_test_db(self, old_database_name=None, verbosity=1,
                         keepdb=False, suffix=None):
         if keepdb:
             return
-        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        prefix = self.connection.settings_dict.get("NAME") or ""
         self.connection.ensure_connection()
         client = self.connection.connection.meta.client
         kwargs = {}
@@ -61,8 +61,8 @@ class DatabaseCreation(BaseDatabaseCreation):
             self.connection.connection.Table(name).wait_until_not_exists()
         if hasattr(self, "_original_prefix"):
             if self._original_prefix is None:
-                self.connection.settings_dict.pop("PREFIX_NAME", None)
+                self.connection.settings_dict.pop("NAME", None)
             else:
-                self.connection.settings_dict["PREFIX_NAME"] = (
+                self.connection.settings_dict["NAME"] = (
                     self._original_prefix
                 )

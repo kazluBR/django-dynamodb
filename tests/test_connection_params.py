@@ -30,7 +30,7 @@ from django_dynamodb.base import DatabaseWrapper
 
 
 def make_wrapper(**overrides):
-    settings_dict = {"ENGINE": "django_dynamodb", "PREFIX_NAME": "sample"}
+    settings_dict = {"ENGINE": "django_dynamodb", "NAME": "sample"}
     settings_dict.update(overrides)
     return DatabaseWrapper(settings_dict)
 

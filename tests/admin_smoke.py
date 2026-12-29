@@ -32,7 +32,7 @@ if not settings.configured:
         DATABASES={
             "default": {
                 "ENGINE": "django_dynamodb",
-                "PREFIX_NAME": "smoke",
+                "NAME": "smoke",
                 "REGION": "us-east-1",
                 "ENDPOINT_URL": ENDPOINT_URL,
             }

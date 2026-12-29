@@ -22,7 +22,7 @@ class DatabaseIntrospection(BaseDatabaseIntrospection):
     }
 
     def _prefix(self):
-        return self.connection.settings_dict.get("PREFIX_NAME") or ""
+        return self.connection.settings_dict.get("NAME") or ""
 
     def _physical(self, table_name):
         prefix = self._prefix()

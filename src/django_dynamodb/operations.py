@@ -20,7 +20,7 @@ class DatabaseOperations(BaseDatabaseOperations):
         # flush command.
         self.connection.ensure_connection()
         resource = self.connection.connection
-        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        prefix = self.connection.settings_dict.get("NAME") or ""
         for name in tables:
             physical = f"{prefix}_{name}" if prefix else name
             table = resource.Table(physical)

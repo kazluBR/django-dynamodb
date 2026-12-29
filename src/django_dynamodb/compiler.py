@@ -50,7 +50,7 @@ COUNTER_TABLE_SUFFIX = "counters"
 
 
 def table_name_for(connection, model):
-    prefix = connection.settings_dict.get("PREFIX_NAME") or ""
+    prefix = connection.settings_dict.get("NAME") or ""
     db_table = model._meta.db_table
     return f"{prefix}_{db_table}" if prefix else db_table
 
@@ -705,7 +705,7 @@ def _all_shadow_keys(model, item):
 
 
 def _unique_table(connection):
-    prefix = connection.settings_dict.get("PREFIX_NAME") or ""
+    prefix = connection.settings_dict.get("NAME") or ""
     name = f"{prefix}_{UNIQUE_TABLE_SUFFIX}" if prefix else UNIQUE_TABLE_SUFFIX
     return _resource(connection).Table(name)
 
@@ -820,7 +820,7 @@ def _fk_checks(connection, model, item):
     options = connection.settings_dict.get("OPTIONS") or {}
     if not options.get("fk_integrity_check", True):
         return []
-    prefix = connection.settings_dict.get("PREFIX_NAME") or ""
+    prefix = connection.settings_dict.get("NAME") or ""
     checks = []
     for field in model._meta.fields:
         if not getattr(field, "many_to_one", False):
@@ -1322,8 +1322,14 @@ class SQLCompiler(BaseSQLCompiler):
             return [found] if found else []
 
     def _batch_get_full(self, table, items):
-        """KEYS_ONLY projection: Query keys, BatchGet full items."""
+        """ALL projection returns full items; KEYS_ONLY needs
+        a BatchGet round trip to hydrate them."""
         if not items:
+            return items
+        model_columns = {
+            field.column for field in self.query.model._meta.fields
+        }
+        if any(len(set(item) & model_columns) > 2 for item in items):
             return items
         pk_column = self.query.model._meta.pk.column
         keys = []
@@ -1424,7 +1430,7 @@ class SQLCompiler(BaseSQLCompiler):
                 related_model = fk_field.related_model
                 related_field = related_model._meta.get_field(related_name)
                 prefix = self.connection.settings_dict.get(
-                    "PREFIX_NAME"
+                    "NAME"
                 ) or ""
                 table_name = related_model._meta.db_table
                 if prefix:
@@ -1594,7 +1600,7 @@ class SQLCompiler(BaseSQLCompiler):
             # Reverse relation, e.g. Author.annotate(Count("book")).
             join = self.query.alias_map[source.alias]
             related_model = source.target.model
-            prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+            prefix = self.connection.settings_dict.get("NAME") or ""
             table_name = related_model._meta.db_table
             if prefix:
                 table_name = f"{prefix}_{table_name}"
@@ -1981,7 +1987,7 @@ class SQLInsertCompiler(BaseInsertCompiler):
     """Insert compiler: PutItem per object, atomic counter for auto PKs."""
 
     def _next_pk(self, model):
-        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        prefix = self.connection.settings_dict.get("NAME") or ""
         counter_table_name = (
             f"{prefix}_{COUNTER_TABLE_SUFFIX}" if prefix else COUNTER_TABLE_SUFFIX
         )
@@ -2000,7 +2006,7 @@ class SQLInsertCompiler(BaseInsertCompiler):
         """Keep the auto-PK counter ahead of an explicit numeric PK."""
         if not isinstance(pk_value, int):
             return
-        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        prefix = self.connection.settings_dict.get("NAME") or ""
         counter_table_name = (
             f"{prefix}_{COUNTER_TABLE_SUFFIX}" if prefix else COUNTER_TABLE_SUFFIX
         )

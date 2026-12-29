@@ -20,7 +20,7 @@ settings.configure(
     SECRET_KEY="smoke",
     DATABASES={"default": {
         "ENGINE": "django_dynamodb",
-        "PREFIX_NAME": "mig",
+        "NAME": "mig",
         "REGION": "us-east-1",
         "ENDPOINT_URL": ENDPOINT_URL,
     }},
