@@ -34,7 +34,7 @@ class SchemaEditorTests(unittest.TestCase):
             except client.exceptions.ResourceNotFoundException:
                 pass
 
-    def test_create_model_gsis_keys_only_and_idempotent(self):
+    def test_create_model_gsis_all_and_idempotent(self):
         with connection.schema_editor() as editor:
             editor.create_model(Catalog)
             editor.create_model(Catalog)  # idempotent
@@ -48,7 +48,7 @@ class SchemaEditorTests(unittest.TestCase):
         self.assertIn("nickname-index", gsis)
         self.assertIn("catalog_team_seat_idx", gsis)
         self.assertEqual(
-            gsis["code-index"]["Projection"]["ProjectionType"], "KEYS_ONLY"
+            gsis["code-index"]["Projection"]["ProjectionType"], "ALL"
         )
         self.assertEqual(
             [k["KeyType"] for k in gsis["code-index"]["KeySchema"]],

@@ -26,7 +26,7 @@ settings.configure(
     SECRET_KEY="smoke",
     DATABASES={"default": {
         "ENGINE": "django_dynamodb",
-        "PREFIX_NAME": "adminflow",
+        "NAME": "adminflow",
         "REGION": "us-east-1",
         "ENDPOINT_URL": ENDPOINT_URL,
     }},

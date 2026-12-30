@@ -85,7 +85,7 @@ WSGI_APPLICATION = "sample.wsgi.application"
 DATABASES = {
     "default": {
         "ENGINE": "django_dynamodb",
-        "PREFIX_NAME": "sample",
+        "NAME": "sample",
         "REGION": os.environ.get("AWS_REGION", "us-east-1"),
         "ENDPOINT_URL": os.environ.get("DYNAMODB_ENDPOINT_URL"),
     }

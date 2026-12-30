@@ -145,7 +145,7 @@ class DatabaseCursor:
     def _extract_table_name(self, query):
         query = query.lower()
 
-        prefix = settings.DATABASES["default"].get("PREFIX_NAME", '')
+        prefix = settings.DATABASES["default"].get("NAME", '')
         table_name = ""
         
         match = re.search(r"create table (\w+)", query, re.IGNORECASE)

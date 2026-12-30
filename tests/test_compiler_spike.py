@@ -37,7 +37,7 @@ if not settings.configured:
         DATABASES={
             "default": {
                 "ENGINE": "django_dynamodb",
-                "PREFIX_NAME": "spike",
+                "NAME": "spike",
                 "REGION": "us-east-1",
                 "ENDPOINT_URL": ENDPOINT_URL,
             },

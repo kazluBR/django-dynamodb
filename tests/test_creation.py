@@ -41,7 +41,7 @@ class CreationTests(unittest.TestCase):
         finally:
             connection.creation.destroy_test_db(verbosity=0)
         self.assertEqual(
-            connection.settings_dict.get("PREFIX_NAME"), "spike"
+            connection.settings_dict.get("NAME"), "spike"
         )
         print(f"test db cycle: {time.monotonic() - started:.2f}s")
 

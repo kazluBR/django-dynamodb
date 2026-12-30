@@ -11,7 +11,7 @@ Conventions (Task 3.3 decisions):
 - Billing is on-demand by default; provisioned capacity is
   configurable via DATABASES OPTIONS and applies to the
   table and every GSI.
-- GSI projection defaults to KEYS_ONLY and is configurable
+- GSI projection defaults to ALL and is configurable
   per index via OPTIONS["gsi_projection"].
 - More than 20 GSIs on one table is a clear migration
   error, never a silent Scan fallback.
@@ -73,7 +73,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         return self.connection.settings_dict.get("OPTIONS") or {}
 
     def _table_name(self, model):
-        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        prefix = self.connection.settings_dict.get("NAME") or ""
         name = model._meta.db_table
         return f"{prefix}_{name}" if prefix else name
 
@@ -92,9 +92,9 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         raise NotSupportedError(f"Unknown billing_mode {mode!r}.")
 
     def _projection(self, index_name):
-        config = self._options().get("gsi_projection", "KEYS_ONLY")
+        config = self._options().get("gsi_projection", "ALL")
         if isinstance(config, dict):
-            config = config.get(index_name, "KEYS_ONLY")
+            config = config.get(index_name, "ALL")
         if config in ("KEYS_ONLY", "ALL"):
             return {"ProjectionType": config}
         if isinstance(config, (list, tuple)):
@@ -109,7 +109,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         return self.connection.connection
 
     def _ensure_aux_tables(self, resource):
-        prefix = self.connection.settings_dict.get("PREFIX_NAME") or ""
+        prefix = self.connection.settings_dict.get("NAME") or ""
         billing, throughput = self._billing_kwargs()
         for suffix, key in (("counters", "name"), ("unique", "key")):
             name = f"{prefix}_{suffix}" if prefix else suffix

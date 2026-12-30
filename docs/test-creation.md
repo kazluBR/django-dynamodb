@@ -1,8 +1,8 @@
 # Test databases
 
 Isolation is a table prefix, not a database.
-`create_test_db` swaps `PREFIX_NAME` to `test_<prefix>`
-(configurable via `DATABASES[...]["TEST"]["PREFIX_NAME"]`)
+`create_test_db` swaps `NAME` to `test_<prefix>`
+(configurable via `DATABASES[...]["TEST"]["NAME"]`)
 and runs `migrate --run-syncdb`; `destroy_test_db`
 deletes every prefixed table and restores the prefix.
 
