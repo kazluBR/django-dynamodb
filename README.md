@@ -32,7 +32,7 @@ DATABASES = {
     "default": {
         "ENGINE": "django_dynamodb",
         "NAME": "myapp",
-        "PREFIX_NAME": "myapp",
+        "NAME": "myapp",
         "OPTIONS": {"region_name": "us-east-1"},
     }
 }
@@ -76,6 +76,7 @@ wrong results. See [docs/limitations.md](docs/limitations.md) and
 ## Documentation
 
 - [Configuration](docs/configuration.md)
+- [Feature matrix](docs/features.md)
 - [Guardrails and telemetry](docs/guardrails.md)
 - [Locking](docs/locking.md)
 - [Limitations](docs/limitations.md)
