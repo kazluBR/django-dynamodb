@@ -1,6 +1,6 @@
 # Django test suite against this backend
 
-Run on 2026-12-28, updated after Task 5.6 against Django 6.1 (stable/6.1.x) with
+Run against Django 6.1 (stable/6.1.x) with
 moto server as the DynamoDB endpoint. No failures are
 hidden behind skips: skipped counts are Django's own
 feature-based skips.
@@ -50,16 +50,10 @@ python runtests.py basic --settings=test_dynamodb
 Against DynamoDB Local, set `DYNAMODB_ENDPOINT_URL`
 instead of running moto server.
 
-## Failure inventory after Task 5.6
+## Failure inventory
 
-Task 5.6 implemented distinct, ordering by F and
-expressions, model instance where a PK is expected,
-Now and DatabaseDefault on insert, subquery in __in
-and ColPairs. The inventory had attributed about 69
-cases to those causes; the net pass gain was 13
-(basic +2, queries +10, many_to_one +1). The
-inventory counts cases that touch a cause, not cases
-that cause alone resolves: many tests stack several
+The inventory counts cases that touch a cause, not
+cases that cause alone resolves: many tests stack several
 unsupported shapes, so fixing one moves them from
 error to assertion failure instead of passing.
 Ordering stayed at 17 of 43 for the same reason: its

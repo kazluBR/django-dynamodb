@@ -46,7 +46,7 @@ filter match nothing, and `updated == 0` tells you to
 retry with fresh state. Inside `atomic()` the writes
 flush as one transaction, so multi-object optimistic
 updates commit or fail together within the transaction
-limits documented for Task 3.1.
+limits in docs/limitations.md.
 
 The backend does not manage a version field for you:
 which field versions a model, and what a conflict means

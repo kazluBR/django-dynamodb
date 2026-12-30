@@ -32,7 +32,6 @@ DATABASES = {
     "default": {
         "ENGINE": "django_dynamodb",
         "NAME": "myapp",
-        "NAME": "myapp",
         "OPTIONS": {"region_name": "us-east-1"},
     }
 }
