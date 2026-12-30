@@ -27,3 +27,8 @@ classifiers = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/django_dynamodb"]
+
+[project.urls]
+Homepage = "https://github.com/kazluBR/django-dynamodb"
+Repository = "https://github.com/kazluBR/django-dynamodb"
+Issues = "https://github.com/kazluBR/django-dynamodb/issues"

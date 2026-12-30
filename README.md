@@ -38,7 +38,9 @@ DATABASES = {
 ```
 
 Then run `python manage.py migrate` as usual. Tables and GSIs are
-created from your models: one prefixed table per model, a GSI per
+created from your models: NAME is the prefix of every table, so
+NAME "myapp" creates tables named myapp_<model>, one table per
+model, a GSI per
 foreign key and `db_index` field, on-demand billing by default.
 Provisioning on real AWS takes minutes because GSI creation is
 asynchronous; the schema editor waits for indexes to settle.
