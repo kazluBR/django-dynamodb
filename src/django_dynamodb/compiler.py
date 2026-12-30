@@ -21,8 +21,7 @@ Scope of the spike, deliberately narrow:
 
 Everything else raises ``NotSupportedError`` with an explicit message
 instead of silently returning wrong results. See
-``docs/compiler-spike.md`` for what the query tree exposes, what it does
-not, and the costs this design hides if left unguarded.
+``docs/features.md`` and ``docs/limitations.md``.
 """
 
 import datetime
