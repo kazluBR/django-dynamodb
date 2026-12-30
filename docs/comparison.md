@@ -40,10 +40,12 @@ ALL GSI projection.
 | Create order | 147 | 237 | 15.0 |
 | Create book | 413 | 150 | 27.6 |
 
-Raw latency is not the argument. Against idiomatic
-PynamoDB the direct layer wins latency and cost; against
-PostgreSQL the worsening is large, even allowing for round
-trip time. What this backend buys is the stock Django
+With ALL projection this backend is competitive with
+idiomatic PynamoDB on common screens, ahead on my orders
+and create order, and behind on category filter, search
+and create book, where hand designed access patterns and
+denormalization still win. Against PostgreSQL the latency
+worsening is large, even allowing for round trip time. What this backend buys is the stock Django
 ecosystem, Admin, auth, sessions and migrations, on
 DynamoDB with near zero idle cost, against an RDS floor
 around US$ 14 per month idle. The niche is existing Django
